@@ -136,7 +136,7 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         if(!std::filesystem::create_directory(output))throw std::runtime_error("resource capture directory already exists");
         outputOwned=true;
         ebon::save(output/"resource_state.json",
-            "{\"format\":\"EbonResources-v1\",\"status\":\"discovering\",\"success\":false}\n");
+            "{\"format\":\"EbonResources-v1\",\"status\":\"discovering\",\"success\":false,\"build_sha256\":"+ebon::quote(digest)+"}\n");
         ebon::InProcessReader memory;
         auto resourceConfig=config;
         // Capture the menu component cache in the same fresh inventory as its
@@ -148,6 +148,29 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         const auto deadline=GetTickCount64()+(ULONGLONG)timeout*1000;
         const auto started=GetTickCount64();
         const bool deferredNetwork=config.number("resource_defer_network",1)!=0;
+        ULONGLONG metadataDone=0,resourcesDone=0,networkDone=0;
+        const auto pipeline=[&](const char* phase,const std::string& error="",
+                                const char* progress="",std::uint64_t done=0,std::uint64_t total=0){
+            ebon_hunter::atomicSave(output/"capture_pipeline.json","{\"format\":\"EbonCapturePipeline-v1\",\"phase\":"+ebon::quote(phase)+
+                ",\"network_deferred\":"+(deferredNetwork?"true":"false")+
+                ",\"elapsed_ms\":"+std::to_string(GetTickCount64()-started)+
+                ",\"metadata_ms\":"+(metadataDone?std::to_string(metadataDone-started):"null")+
+                ",\"resources_ms\":"+(resourcesDone?std::to_string(resourcesDone-metadataDone):"null")+
+                ",\"network_ms\":"+(networkDone&&resourcesDone?std::to_string(networkDone-resourcesDone):"null")+
+                ",\"progress\":"+ebon::quote(progress)+",\"done\":"+std::to_string(done)+",\"total\":"+std::to_string(total)+
+                ",\"error\":"+(error.empty()?"null":ebon::quote(error))+"}\n");
+        };
+        const auto captureTimeMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        ebon::save(output/"resource_capture_info.json",
+            "{\"format\":\"EbonResourceCaptureInfo-v1\",\"build_sha256\":"+ebon::quote(digest)+
+            ",\"started_unix_ms\":"+std::to_string(captureTimeMs)+
+            ",\"scenario\":"+ebon::quote(config.text("resource_scenario"))+
+            ",\"step\":"+ebon::quote(config.text("resource_step"))+
+            ",\"label\":"+ebon::quote(config.text("resource_label"))+
+            ",\"target\":"+ebon::quote(config.text("resource_target"))+
+            ",\"category\":"+ebon::quote(config.text("resource_category"))+"}\n");
+        pipeline("reflection");
         std::unique_ptr<ebon::SnapshotReader> metadata;
         std::unique_ptr<ebon::Reflection> current;
         bool reflectionClean=false;
@@ -158,7 +181,21 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
             current=std::make_unique<ebon::Reflection>(*metadata,resourceConfig,module);
             current->moduleSha256=digest;
             current->setDeadline(deadline);
-            try{reflectionClean=current->collect(!deferredNetwork);}
+            ULONGLONG nextProgress=0;
+            std::string lastPhase;
+            current->onProgress=[&](const char* phase,std::uint64_t done,std::uint64_t total){
+                const auto now=GetTickCount64();
+                if(lastPhase==phase&&now<nextProgress)return;
+                lastPhase=phase;
+                nextProgress=now+2000;
+                pipeline("reflection","",phase,done,total);
+                ebon::console::logf("info","F10 reflection %s: %llu/%llu",phase,
+                    static_cast<unsigned long long>(done),static_cast<unsigned long long>(total));
+            };
+            try{
+                reflectionClean=current->collect(!deferredNetwork);
+                current->onProgress={};
+            }
             catch(const std::exception& e){
                 const auto detail="attempt "+std::to_string(attempt)+" threw during live reflection: "+e.what();
                 attemptDiagnostics.push_back(detail);ebon::console::log("warn","resource reflection retry: "+detail);
@@ -200,18 +237,12 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         }
         // Save the exact schemas used to decode values, independently of the
         // original startup snapshot, which may precede scene/asset loading.
+        pipeline("writing_reflection");
         current->write(output/"reflection",reflectionClean);
         if(!reflectionClean)current->writeState(output/"reflection",false,"partial_live_inventory");
-        const auto metadataDone=GetTickCount64();
-        ULONGLONG resourcesDone=0,networkDone=0;
-        const auto pipeline=[&](const char* phase,const std::string& error=""){
-            ebon::save(output/"capture_pipeline.json","{\"format\":\"EbonCapturePipeline-v1\",\"phase\":"+ebon::quote(phase)+
-                ",\"network_deferred\":"+(deferredNetwork?"true":"false")+",\"metadata_ms\":"+std::to_string(metadataDone-started)+
-                ",\"resources_ms\":"+(resourcesDone?std::to_string(resourcesDone-metadataDone):"null")+
-                ",\"network_ms\":"+(networkDone&&resourcesDone?std::to_string(networkDone-resourcesDone):"null")+
-                ",\"error\":"+(error.empty()?"null":ebon::quote(error))+"}\n");
-        };
+        metadataDone=GetTickCount64();
         pipeline("resources");
+        ebon::console::log("info","F10 reflection saved; exporting resource bodies");
         // Keep the owned discovering state: a polling Windows reader may deny
         // DeleteFileW sharing even though it allows the normal state writes.
         ebon::resources::Dumper dumper(memory,*current,resourceConfig,output);
@@ -242,9 +273,99 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         return ok;
     } catch(const std::exception& e) {
         ebon::console::logf("error","F10 resource capture failed: %s",e.what());
-        if(outputOwned)try {ebon::save(output/"resource_state.json","{\"format\":\"EbonResources-v1\",\"status\":\"failed\",\"success\":false,\"error\":"+ebon::quote(e.what())+"}\n");}catch(...){}
+        if(outputOwned)try {ebon::save(output/"resource_state.json","{\"format\":\"EbonResources-v1\",\"status\":\"failed\",\"success\":false,\"build_sha256\":"+ebon::quote(digest)+",\"error\":"+ebon::quote(e.what())+"}\n");}catch(...){}
         return false;
     }
+}
+
+struct ResourceHotkeyJob {
+    ebon::Config config;
+    ebon::Module module;
+    std::string digest;
+    std::filesystem::path output;
+    DWORD terminalPid;
+};
+
+static ebon::Config consumeResourceRequest(const ResourceHotkeyJob& job,const std::filesystem::path& path) {
+    ebon::Config request;
+    // Claim by rename so an overlapping writer can publish the next request
+    // without modifying the one being processed.
+    const auto claimed=job.output/"resource_capture.processing";
+    if(!MoveFileExW(path.c_str(),claimed.c_str(),MOVEFILE_REPLACE_EXISTING))
+        throw std::runtime_error("cannot claim resource_capture.request");
+    try {
+        if(std::filesystem::file_size(claimed)>4096)
+            throw std::runtime_error("resource request exceeds 4 KiB");
+        request.load(claimed);
+    } catch(...) {
+        DeleteFileW(claimed.c_str());
+        throw;
+    }
+    DeleteFileW(claimed.c_str());
+    auto config=job.config;
+    for(const auto& [key,value]:request.values){
+        if(key!="scenario"&&key!="step"&&key!="label"&&key!="target"&&key!="category")
+            throw std::runtime_error("unknown resource request key: "+key);
+        ebon::wide(value); // Reject invalid UTF-8 before publishing JSON.
+        config.values["resource_"+key]=value;
+    }
+    return config;
+}
+
+static DWORD WINAPI resourceHotkeyWorker(LPVOID param) {
+    std::unique_ptr<ResourceHotkeyJob> job(static_cast<ResourceHotkeyJob*>(param));
+    const auto request=job->output/"resource_capture.request";
+    const auto marker=job->output/"resource_hotkey_state.json";
+    unsigned serial=0;
+    std::filesystem::path lastOutput;
+    bool lastSuccess=false;
+    const auto publish=[&](const char* status){
+        try {
+            ebon_hunter::atomicSave(marker,"{\"format\":\"EbonResourceHotkey-v1\",\"status\":"+ebon::quote(status)+
+                ",\"process_id\":"+std::to_string(GetCurrentProcessId())+
+                ",\"last_output\":"+ebon::quote(lastOutput.u8string())+
+                ",\"last_success\":"+(lastSuccess?"true":"false")+"}\n");
+        } catch(const std::exception& e){ebon::console::logf("warn","cannot publish F10 state: %s",e.what());}
+    };
+    bool wasDown=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+    publish("armed");
+    ebon::console::log("success","F10 resource dump ready in the game or its log window. Output: resources/res_N");
+    for(;;){
+        const bool pressed=ebon::keyPressedEdge(GetAsyncKeyState(VK_F10),wasDown);
+        const bool requested=GetFileAttributesW(request.c_str())!=INVALID_FILE_ATTRIBUTES;
+        DWORD foregroundPid=0;
+        if(pressed)GetWindowThreadProcessId(GetForegroundWindow(),&foregroundPid);
+        const bool validForeground=ebon::isForegroundForGame(foregroundPid,GetCurrentProcessId(),job->terminalPid);
+        if(pressed&&!validForeground)
+            ebon::console::logf("warn","F10 press observed outside game/log window; foreground pid=%lu game pid=%lu log pid=%lu",
+                foregroundPid,GetCurrentProcessId(),job->terminalPid);
+        if(requested||(pressed&&validForeground)){
+            try {
+                const auto config=requested?consumeResourceRequest(*job,request):job->config;
+                ebon::console::log("info",requested?"resource_capture.request detected":"F10 key press detected in foreground game/log window");
+                do{lastOutput=job->output/"resources"/("res_"+std::to_string(++serial));}
+                while(std::filesystem::exists(lastOutput));
+                lastSuccess=false;
+                publish("running");
+                lastSuccess=captureResources(config,job->module,job->digest,lastOutput);
+                publish("armed");
+            }catch(const std::exception& e){ebon::console::logf("warn","F10 request failed: %s",e.what());}
+            wasDown=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+        }
+        Sleep(10);
+    }
+}
+
+static void startResourceHotkey(const ebon::Config& config,const ebon::Module& mod,const std::string& digest,
+                                const std::filesystem::path& output,DWORD terminalPid) {
+    auto job=std::make_unique<ResourceHotkeyJob>(ResourceHotkeyJob{config,mod,digest,output,terminalPid});
+    HMODULE module=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(&resourceHotkeyWorker),&module))
+        throw std::runtime_error("cannot retain DLL for the F10 listener");
+    const auto thread=CreateThread(nullptr,0,resourceHotkeyWorker,job.get(),0,nullptr);
+    if(!thread){FreeLibrary(module);throw std::runtime_error("cannot start the F10 listener");}
+    job.release(); // The listener owns the job and the DLL reference for the process lifetime.
+    CloseHandle(thread);
 }
 
 static void captureCharacter(const ebon::Config& config,const ebon::Module& module,const std::string& digest,
@@ -273,6 +394,8 @@ static void captureCharacter(const ebon::Config& config,const ebon::Module& modu
         if(!loader.load(path,30000,loaded,error))throw std::runtime_error(error);
         state("exporting","",loaded);
         auto focused=config;focused.values["resource_character_focus"]=path;
+        focused.values.erase("resource_target");
+        focused.values.erase("resource_category");
         focused.values["resource_feature_only"]="1";focused.values["resource_feature_exports"]="1";
         focused.values["resource_character_max_objects"]="8192";
         if(!captureResources(focused,module,digest,job/"resources"/"res_1"))
@@ -491,6 +614,11 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         ebon::console::logf("success", "module validated: %s sha256=%s", ebon::utf8(mod.name).c_str(), digest.c_str());
         if(sampleRequested)ebon::console::log("info","[F8] status=initializing | 正在等待反射采集和入口校验，就绪后会明确提示。反射/F10 完成不代表 F8 就绪。");
 
+        if(config.number("resource_hotkey",1)){
+            try{startResourceHotkey(config,mod,digest,outputPath,logViewerPid);}
+            catch(const std::exception& e){ebon::console::logf("warn","F10 listener failed: %s",e.what());}
+        }
+
         // Start only after the selected profile and output have passed validation.
         // AES has its own lifetime/deadline and never holds up reflection capture.
         // aes_hotkey=1 only listens for F9 inside this capture's dumper terminal,
@@ -650,31 +778,29 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                                 reflection.objects.size(),reflection.types.size(),reflection.propertyCount,outputPath.u8string().c_str());
                             finishSdk(outputPath,true);
                             const auto watchSeconds=ini.number("network_watch_seconds",0);
-                            const bool resourceHotkey=config.number("resource_hotkey",1)!=0;
                             const bool sampleEnabled=config.number("game_rpc_sample_capture",0)!=0;
+                            const bool characterEnabled=config.number("character_load_enabled",0)!=0;
                             const auto versionWatchSeconds=config.number("network_version_watch_seconds",900);
                             if(versionWatchSeconds<0||versionWatchSeconds>3600)throw std::runtime_error("network_version_watch_seconds must be in 0..3600");
                             const bool versionWatch=config.number("network_version_collect",1)&&
                                 config.number("network_version_getter_rva",0)>0&&versionWatchSeconds>0;
                             if(watchSeconds<0||watchSeconds>1800)throw std::runtime_error("network_watch_seconds must be in 0..1800");
-                            if(sdkHotkey||resourceHotkey||sampleEnabled||watchSeconds>0||versionWatch){
+                            if(sdkHotkey||sampleEnabled||characterEnabled||watchSeconds>0||versionWatch){
                                 if(sdkHotkey)ebon::console::log("success","F5 SDK dump ready again; later captures write sdk_snapshot_N without overwriting the first dump.");
                                 if(watchSeconds>0)ebon::console::log("info","network recapture watcher ready; create network_capture.request in the capture directory to take a new snapshot");
-                                if(resourceHotkey)ebon::console::log("success","F10 resource dump ready in the game or its log window: tables, assets, loaded maps/actors/components, script assets and references. Repeat in each scene or feature screen. Offline files: use dump-res. Output: resources/res_N");
                                 const auto until=GetTickCount64()+(ULONGLONG)watchSeconds*1000;
                                 const auto versionUntil=GetTickCount64()+(ULONGLONG)versionWatchSeconds*1000;
                                 ULONGLONG nextVersionCheck=0,nextRpcSampleFlush=0;
-                                unsigned serial=0,resourceSerial=0;
-                                bool wasF10=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+                                unsigned serial=0;
                                 bool wasF8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-                                if(config.number("character_load_enabled",0)){
+                                if(characterEnabled){
                                     ebon::save(outputPath/"character_loader_ready.json","{\"format\":\"EbonCharacterLoaderReady-v1\",\"process_id\":"+std::to_string(GetCurrentProcessId())+
                                         ",\"build_sha256\":"+ebon::quote(digest)+",\"enabled\":true}\n");
                                     ebon::console::log("success","Character loader ready; use capture-character after entering the game scene.");
                                 }
                                 const bool sampleHotkey=rpcSampleCapture.installed();
                                 if(sampleEnabled)rpcSampleCapture.reportStatus();
-                                while(sdkHotkey||resourceHotkey||sampleEnabled||GetTickCount64()<until||(versionWatch&&GetTickCount64()<versionUntil)){
+                                while(sdkHotkey||sampleEnabled||characterEnabled||GetTickCount64()<until||(versionWatch&&GetTickCount64()<versionUntil)){
                                     if(sdkHotkey&&GetFileAttributesW(sdkRequest.c_str())!=INVALID_FILE_ATTRIBUTES){
                                         if(!DeleteFileW(sdkRequest.c_str()))throw std::runtime_error("cannot consume the SDK request");
                                         std::filesystem::path sdkOutput;
@@ -688,7 +814,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                         finishSdk(sdkOutput,sdkOk);
                                     }
                                     const auto characterRequest=outputPath/"character_capture.request";
-                                    if(config.number("character_load_enabled",0)&&GetFileAttributesW(characterRequest.c_str())!=INVALID_FILE_ATTRIBUTES)
+                                    if(characterEnabled&&GetFileAttributesW(characterRequest.c_str())!=INVALID_FILE_ATTRIBUTES)
                                         captureCharacter(config,mod,digest,reflection,outputPath,characterRequest);
                                     if(rpcSampleCapture.installed()&&GetTickCount64()>=nextRpcSampleFlush){
                                         nextRpcSampleFlush=GetTickCount64()+500;
@@ -701,8 +827,6 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                     }
                                     DWORD foregroundPid=0;
                                     GetWindowThreadProcessId(GetForegroundWindow(),&foregroundPid);
-                                    const SHORT f10State=GetAsyncKeyState(VK_F10);
-                                    const bool pressedEdge=ebon::keyPressedEdge(f10State,wasF10);
                                     const SHORT f8State=GetAsyncKeyState(VK_F8);
                                     const bool f8Pressed=ebon::keyPressedEdge(f8State,wasF8);
                                     if(sampleHotkey&&f8Pressed&&ebon::isForegroundForGame(foregroundPid,GetCurrentProcessId(),logViewerPid)){
@@ -711,25 +835,6 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                     }
                                     if(sampleEnabled&&!sampleHotkey&&f8Pressed&&ebon::isForegroundForGame(foregroundPid,GetCurrentProcessId(),logViewerPid))
                                         rpcSampleCapture.reportStatus();
-                                    const auto resourceRequest=outputPath/"resource_capture.request";
-                                    const bool requested=resourceHotkey&&GetFileAttributesW(resourceRequest.c_str())!=INVALID_FILE_ATTRIBUTES;
-                                    const bool validForeground=ebon::isForegroundForGame(foregroundPid,GetCurrentProcessId(),logViewerPid);
-                                    const bool pressed=resourceHotkey&&pressedEdge&&validForeground;
-                                    if(resourceHotkey&&pressedEdge&&!validForeground)
-                                        ebon::console::logf("warn","F10 press observed outside game/log window; foreground pid=%lu game pid=%lu log pid=%lu",
-                                                            foregroundPid,GetCurrentProcessId(),logViewerPid);
-                                    if(pressed||requested){
-                                        if(requested){
-                                            DeleteFileW(resourceRequest.c_str());
-                                            ebon::console::log("info","resource_capture.request detected");
-                                        }else ebon::console::log("info","F10 key press detected in foreground game/log window");
-                                        std::filesystem::path resourceOutput;
-                                        do {resourceOutput=outputPath/"resources"/("res_"+std::to_string(++resourceSerial));}
-                                        while(std::filesystem::exists(resourceOutput));
-                                        captureResources(config,mod,digest,resourceOutput);
-                                        // A held key triggers once, including during a long capture.
-                                        wasF10=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
-                                    }
                                     const auto request=outputPath/"network_capture.request";
                                     if(GetTickCount64()<until&&GetFileAttributesW(request.c_str())!=INVALID_FILE_ATTRIBUTES){
                                         DeleteFileW(request.c_str());

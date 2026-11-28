@@ -724,6 +724,16 @@ int run(const std::filesystem::path& output) {
     require(!std::filesystem::exists(output/"scene"/"data"/"Engine"/"Transient.EvalFixture.jsonl"),"Evaluation class was incorrectly selected as Lua");
     require(contents(output/"scene"/"data"/"Engine"/"Transient.QuestRuntime.jsonl").find("\"CurrentQuestId\":5150")!=std::string::npos,"non-DataAsset gameplay manager was excluded");
     {
+        auto targeted=config;
+        targeted.values["resource_target"]="/Game/Maps/MapFixture";
+        ebon::resources::Dumper dumper(memory,reflection,targeted,output/"scene-targeted");
+        require(dumper.run(),"targeted map capture returned no resources");
+        require(std::filesystem::exists(output/"scene-targeted"/"data"/"Maps"/"MapFixture.PersistentLevel.PlacedNPC.SceneRoot.jsonl"),
+                "targeted map capture discarded a matching descendant");
+        require(!std::filesystem::exists(output/"scene-targeted"/"data"/"Lua"/"LuaFixture.jsonl"),
+                "targeted map capture exported an unrelated asset");
+    }
+    {
         auto focused=config;focused.values["resource_game_objects"]="0";
         ebon::resources::Dumper dumper(memory,reflection,focused,output/"scene-focused");
         require(dumper.run(),"disabling gameplay objects prevented scene capture");

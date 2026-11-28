@@ -73,7 +73,7 @@ int wmain(int argc,wchar_t** argv) {
     // aes_hotkey=1 leaves the scan disarmed until the hotkey request; every other
     // mode keeps the immediate start so the reflection timing assertions hold.
     ebon::save(profile,std::string("aes_hunt=")+(aes||aesError||aesHotkey?"1":"0")+
-               "\nsdk_hotkey="+(sdkHotkey?"1":"0")+
+               "\nsdk_hotkey="+(sdkHotkey||resources?"1":"0")+
                "\nsdk_timeout_seconds=2"+
                "\naes_hotkey="+(aesHotkey?"1":"0")+
                "\naes_timeout_seconds=5\naes_retry_ms=25\naes_pak="+
@@ -154,6 +154,17 @@ int wmain(int argc,wchar_t** argv) {
         logs.close();
         if(delayed&&text.find("metadata is not ready")!=text.npos)
             put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,reinterpret_cast<std::uint64_t>(storage.data())+0x31000);
+        if(resources){
+            if(text.find("F10 resource dump ready")==text.npos){Sleep(10);continue;}
+            if(std::filesystem::exists(output/"objects.jsonl")){std::cerr<<"F10 required a startup SDK snapshot\n";return 23;}
+            if(!resourceRequests){ebon::save(output/"resource_capture.request","scenario=swap\nstep=before\ntarget=/Game/Missing\n");resourceRequests=1;}
+            std::ifstream resourceFile(output/"resources"/("res_"+std::to_string(resourceRequests))/"resource_state.json",std::ios::binary);
+            const std::string resourceState((std::istreambuf_iterator<char>(resourceFile)),{});
+            if(resourceState.find("\"status\":\"no_resources\"")==resourceState.npos){Sleep(10);continue;}
+            if(resourceRequests==1){ebon::save(output/"resource_capture.request","");resourceRequests=2;Sleep(10);continue;}
+            std::cout<<"F10 served both requests while the SDK was waiting\n";
+            return 0;
+        }
         if(missing&&state.find("\"status\":\"failed\"")!=state.npos&&text.find("capture failed;")!=text.npos){
             const bool ok=sawProgress&&state.find("found 0")!=state.npos&&
                 !std::filesystem::exists(output/"objects.jsonl")&&GetTickCount64()-firstProgress<6000;
@@ -161,14 +172,6 @@ int wmain(int argc,wchar_t** argv) {
             return ok?0:4;
         }
         if(!missing&&state.find("\"success\":true")!=state.npos&&text.find("dump finished:")!=text.npos){
-            if(resources){
-                if(!resourceRequests){ebon::save(output/"resource_capture.request","");resourceRequests=1;}
-                std::ifstream resourceFile(output/"resources"/("res_"+std::to_string(resourceRequests))/"resource_state.json",std::ios::binary);
-                const std::string resourceState((std::istreambuf_iterator<char>(resourceFile)),{});
-                resourceFile.close();
-                if(resourceState.find("\"status\":\"no_resources\"")==resourceState.npos){Sleep(10);continue;}
-                if(resourceRequests==1){ebon::save(output/"resource_capture.request","");resourceRequests=2;Sleep(10);continue;}
-            }
             if(aes||aesError||aesHotkey){
                 std::ifstream aesFile(output/"aes"/"aes_state.json",std::ios::binary);
                 const std::string aesState((std::istreambuf_iterator<char>(aesFile)),{});

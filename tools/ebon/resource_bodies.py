@@ -19,7 +19,11 @@ CATEGORIES = (
 )
 
 
-def _json_lines(stream, maximum: int):
+class InvalidResourcePayload(ContainerError):
+    pass
+
+
+def _json_lines(stream, maximum: int, *, on_truncated_tail=None):
     while raw := stream.readline(maximum + 1):
         if len(raw) > maximum:
             raise ContainerError("resource JSONL line exceeds size limit")
@@ -28,9 +32,12 @@ def _json_lines(stream, maximum: int):
         try:
             value = json.loads(raw)
         except (ValueError, RecursionError) as error:
-            raise ContainerError("invalid resource JSONL") from error
+            if on_truncated_tail is not None and not raw.endswith(b"\n"):
+                on_truncated_tail()
+                return
+            raise InvalidResourcePayload("invalid resource JSONL") from error
         if not isinstance(value, dict):
-            raise ContainerError("resource JSONL record must be an object")
+            raise InvalidResourcePayload("resource JSONL record must be an object")
         yield value
 
 
@@ -82,7 +89,7 @@ def _body_path(identity: str) -> str:
 
 
 class ResourceBodyExporter:
-    def __init__(self, capture: Path, output: Path, limits: BundleLimits | None = None):
+    def __init__(self, capture: Path, output: Path, limits: BundleLimits | None = None, *, recover_interrupted=False):
         self.capture, self.output = capture.resolve(), output.resolve()
         self.limits = limits or BundleLimits(max_total_mb=4096, max_manifest_mb=64)
         self.limits.validate()
@@ -92,6 +99,7 @@ class ResourceBodyExporter:
             raise ContainerError("body output must be separate from the read-only capture")
         if self.output.exists() and (not self.output.is_dir() or any(self.output.iterdir())):
             raise ContainerError("body output must be new or empty")
+        self.recover_interrupted = recover_interrupted
         self.source_state = self.read_state()
         self.deadline = time.monotonic() + self.limits.timeout_seconds
         self.resources = self.copies = self.payload_bytes = self.metadata_bytes = self.recovered = self.partial_resources = 0
@@ -120,7 +128,10 @@ class ResourceBodyExporter:
             raise ContainerError("invalid capture state") from error
         if not isinstance(state, dict) or state.get("format") != "EbonResources-v1":
             raise ContainerError("expected an EbonResources-v1 F10 capture")
-        if state.get("status") not in {"complete", "complete_with_unresolved", "failed", "no_resources"}:
+        statuses = {"complete", "complete_with_unresolved", "failed", "no_resources"}
+        if self.recover_interrupted:
+            statuses.update({"discovering", "collecting"})
+        if state.get("status") not in statuses:
             raise ContainerError("capture is still running or has an unknown status")
         return state
 
@@ -151,7 +162,7 @@ class ResourceBodyExporter:
         rows = iter(_json_lines(io.BytesIO(data), min(maximum, 64 * 1024 * 1024)))
         header = next(rows, None)
         if not header or not isinstance(header.get("kind"), str) or not isinstance(header.get("object"), str):
-            raise ContainerError("resource body has no valid identity header")
+            raise InvalidResourcePayload("resource body has no valid identity header")
         count, unresolved = 0, _unresolved_count(header)
         if header["kind"] in {"DataTable", "StringTable"}:
             for row in rows:
@@ -159,12 +170,12 @@ class ResourceBodyExporter:
                 valid = (isinstance(row.get("row"), str) and isinstance(row.get("values"), dict)) if header["kind"] == "DataTable" else (
                     isinstance(row.get("key"), str) and isinstance(row.get("source_candidates"), list))
                 if not valid:
-                    raise ContainerError("invalid table body row")
+                    raise InvalidResourcePayload("invalid table body row")
                 count += 1
                 unresolved += _unresolved_count(row)
         else:
             if not isinstance(header.get("values"), dict) or next(rows, None) is not None:
-                raise ContainerError("invalid object body")
+                raise InvalidResourcePayload("invalid object body")
             count = 1
         return data, header, count, unresolved
 
@@ -223,6 +234,7 @@ class ResourceBodyExporter:
         result = {"format": "EbonResourceBodies-v1", "status": status,
                   "success": self.resources > 0 and error is None, "source_capture": str(self.capture),
                   "source_capture_status": self.source_state.get("status"),
+                  "build_sha256": self.source_state.get("build_sha256"),
                   "source_capture_success": self.source_state.get("success"),
                   "source_capture_error": self.source_state.get("error"),
                   "source_unresolved": self.source_state.get("unresolved", 0),
@@ -249,11 +261,23 @@ class ResourceBodyExporter:
                 return stack.enter_context(path.open("xb"))
             self.manifest = stream("resource_manifest.jsonl")
             self.indexes = {name: stream(name + "/resources.jsonl") for name in CATEGORIES}
+            info = self.source_path("resource_capture_info.json")
+            if info.is_file():
+                with info.open("rb") as source:
+                    marker = source.read(32769)
+                if len(marker) > 32768:
+                    raise ContainerError("resource capture marker exceeds 32 KiB")
+                _write_output(self.output / info.name, marker, overwrite=False)
             self.state("collecting")
             seen = set()
+            recovering = self.recover_interrupted and self.source_state.get("success") is not True
             try:
-                with self.source_path("resource_manifest.jsonl").open("rb") as source:
-                    for record in _json_lines(source, 1024 * 1024):
+                manifest = self.source_path("resource_manifest.jsonl")
+                if manifest.exists() or not recovering:
+                    source = stack.enter_context(manifest.open("rb"))
+                    def truncated_tail():
+                        self.errors.append({"file": "resource_manifest.jsonl", "reason": "truncated final record"})
+                    for record in _json_lines(source, 1024 * 1024, on_truncated_tail=truncated_tail if recovering else None):
                         self.checkpoint()
                         relative = record.get("file")
                         if not isinstance(relative, str):
@@ -267,7 +291,12 @@ class ResourceBodyExporter:
                 for path in sorted(self.source_path("data").rglob("*.jsonl")):
                     relative = path.relative_to(self.capture).as_posix()
                     if relative not in seen:
-                        self.emit(None, relative)
+                        try:
+                            self.emit(None, relative)
+                        except InvalidResourcePayload as error:
+                            if not recovering:
+                                raise
+                            self.errors.append({"file": relative, "reason": str(error)})
                 if self.read_state() != self.source_state:
                     raise ContainerError("source capture state changed during export")
             except (ContainerError, OSError) as error:
@@ -277,5 +306,5 @@ class ResourceBodyExporter:
             return self.state(("complete_with_unresolved" if partial else "complete") if self.resources else "no_resources")
 
 
-def export_resource_bodies(capture: Path, output: Path, limits: BundleLimits | None = None) -> dict:
-    return ResourceBodyExporter(capture, output, limits).run()
+def export_resource_bodies(capture: Path, output: Path, limits: BundleLimits | None = None, *, recover_interrupted=False) -> dict:
+    return ResourceBodyExporter(capture, output, limits, recover_interrupted=recover_interrupted).run()

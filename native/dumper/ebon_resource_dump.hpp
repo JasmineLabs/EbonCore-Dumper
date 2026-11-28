@@ -1,4 +1,5 @@
 #pragma once
+#include <string_view>
 #include "../sdk/ebon_reflection.hpp"
 #include "ebon_resource_categories.hpp"
 #include <cmath>
@@ -42,6 +43,7 @@ class Dumper {
     std::string location_;
     std::uint64_t values_=0,bytes_=0,maxValues_=0,maxBytes_=0;
     ULONGLONG deadline_=0;
+    ULONGLONG nextProgress_=0;
     std::int32_t maxEntries_=0,maxString_=0;
     unsigned maxDepth_=0;
     std::size_t unresolved_=0,resources_=0,rows_=0,texts_=0;
@@ -453,6 +455,11 @@ class Dumper {
         checkpoint();
         ++resources_;
         capturedBodies_[object.path]={file,kind,count,issues};
+        const auto now=GetTickCount64();
+        if(now>=nextProgress_){
+            state("collecting");
+            nextProgress_=now+2000;
+        }
     }
     void table(const Object& o,const Type& type){
         const Property* rowProperty=nullptr;
@@ -590,6 +597,27 @@ class Dumper {
     // Targeted capture helpers are defined here, using the same validated
     // value decoder and budgets as ordinary resource bodies.
     #include "ebon_feature_capture.inl"
+    void captureTargets(const std::string& target,const std::string& category){
+        if(!target.empty()&&(target.front()!='/'||target.find('\\')!=target.npos))
+            throw std::runtime_error("resource target must be an Unreal object, class, or package path");
+        const auto& categoryList=categoryNames();
+        if(!category.empty()&&std::find(categoryList.begin(),categoryList.end(),category)==categoryList.end())
+            throw std::runtime_error("unknown resource category: "+category);
+        const auto matches=[&](const std::string& path){
+            return target.empty()||(path.compare(0,target.size(),target)==0&&
+                (path.size()==target.size()||target.back()=='/'||std::string_view("/.:").find(path[target.size()])!=std::string_view::npos));
+        };
+        for(const auto& object:reflection_.objects){
+            checkpoint();
+            auto it=types_.find(object.klass);
+            if(it==types_.end()||(!matches(object.path)&&!matches(it->second->path)))continue;
+            if(!category.empty()){
+                const auto groups=categories(object.path+" "+it->second->path);
+                if(std::find(groups.begin(),groups.end(),category)==groups.end())continue;
+            }
+            exportObject(object);
+        }
+    }
     void state(const std::string& status,const std::string& error=""){
         // Flush at publication boundaries; per-row flushing made large tables
         // and reference reports issue a disk write for every JSON record.
@@ -658,6 +686,12 @@ public:
         textValues_.open(output_/"localization"/"text_values.jsonl",std::ios::binary);
         if(!textValues_)throw std::runtime_error("cannot open localization text output");
         state("collecting");
+        const auto finish=[&](){
+            // Publish the completed body index before the separate network pass.
+            if(afterResources){state("collecting");afterResources();}
+            state(resources_?(unresolved_?"complete_with_unresolved":"complete"):"no_resources");
+            return resources_>0;
+        };
         try{
             location_="reflection_inventory";
             const auto diagnosticCount=reflection_.errors.size()+reflection_.unresolved.size()+reflection_.optionalUnresolved.size();
@@ -673,12 +707,13 @@ public:
             addDiagnostics(reflection_.errors,"reflection_error");
             if(diagnosticRows<1000)addDiagnostics(reflection_.unresolved,"reflection_unresolved");
             if(diagnosticRows<1000)addDiagnostics(reflection_.optionalUnresolved,"reflection_optional_unresolved");
-            capturePriorities();
-            if(config_.number("resource_feature_only",0)){
-                if(afterResources)afterResources();
-                state(resources_?(unresolved_?"complete_with_unresolved":"complete"):"no_resources");
-                return resources_>0;
+            const auto target=config_.text("resource_target"),category=config_.text("resource_category");
+            if(!target.empty()||!category.empty()){
+                captureTargets(target,category);
+                return finish();
             }
+            capturePriorities();
+            if(config_.number("resource_feature_only",0))return finish();
             for(const auto& o:reflection_.objects){
                 if(capturedBodies_.count(o.path)||types_.count(o.address))continue;
                 checkpoint();auto i=types_.find(o.klass);if(i==types_.end())continue;
@@ -713,9 +748,7 @@ public:
                 const auto kind=extraKind(o,type);
                 if(!kind.empty())objectValues(o,type,kind);
             }
-            if(afterResources)afterResources();
-            state(resources_?(unresolved_?"complete_with_unresolved":"complete"):"no_resources");
-            return resources_>0;
+            return finish();
         }catch(const std::exception& e){state("failed",e.what());return false;}
     }
 };

@@ -21,6 +21,11 @@ def _package(path: str) -> str | None:
     return package
 
 
+def package_file_patterns(packages):
+    return [pattern for package in packages for ext in EXTENSIONS for pattern in
+            (f"*/Content/{package}{ext}", f"Content/{package}{ext}", f"{package}{ext}")]
+
+
 def export_battle_assets(capture: Path, client: Path, output: Path, *, key=None, decompressor=None,
                          limits: BundleLimits | None = None) -> dict:
     capture, client, output = capture.resolve(), client.resolve(), output.resolve()
@@ -48,8 +53,7 @@ def export_battle_assets(capture: Path, client: Path, output: Path, *, key=None,
                 raise ContainerError("too many battle package references")
     if not packages:
         raise ContainerError("no captured battle package references; take an F10 capture in a loaded scene")
-    patterns = [pattern for package in packages for ext in EXTENSIONS for pattern in
-                (f"*/Content/{package}{ext}", f"Content/{package}{ext}", f"{package}{ext}")]
+    patterns = package_file_patterns(packages)
     # Constructor validates that the output is outside the installation.
     bundle = ResourceBundle(client, output / "payload", key=key, decompressor=decompressor,
                             patterns=patterns, limits=limits)

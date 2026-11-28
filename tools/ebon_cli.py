@@ -19,17 +19,21 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from tools.ebon.sdk_codegen import CodegenError, generate_sdk
 from tools.ebon.cpp_sdk import generate_cpp_sdk
-from tools.ebon.containers import ContainerError, PakFile, UtocFile
+from tools.ebon.containers import ContainerError, PakFile, UtocFile, _write_output
 from tools.ebon.network_version import checked_network_version
 from tools.ebon.resource_bundle import BundleLimits, dump_resources
 from tools.ebon.resource_bodies import export_resource_bodies
 from tools.ebon.oodle import OodleDecoder, bundled_decoder
 from tools.ebon.feature_capture import audit_feature_capture
-from tools.ebon.battle_assets import export_battle_assets
+from tools.ebon.battle_assets import export_battle_assets, _package, package_file_patterns
 from tools.ebon.gameplay_audit import audit_gameplay_captures
 from tools.ebon.character_capture import audit_character_captures
 from tools.ebon.character_request import request_character
 from tools.ebon.sdk_merge import merge_sdk_captures
+from tools.ebon.profile_update import prepare_profile_update
+from tools.ebon.gameplay_case import export_gameplay_case, verify_gameplay_case
+from tools.ebon.build_diff import compare_client_builds
+from tools.ebon.gameplay_audit import MAX_RECORD, _json
 
 
 def _write_new(path: Path, value: dict) -> None:
@@ -38,6 +42,17 @@ def _write_new(path: Path, value: dict) -> None:
             stream.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n")
     except FileExistsError as exc:
         raise CodegenError(f"refusing to overwrite existing output: {path}") from exc
+
+
+def _write_report(output, result, captures=()):
+    path = Path(output).resolve()
+    if any(path.is_relative_to(Path(source).resolve()) for source in captures if source):
+        raise CodegenError("report output must be outside all source captures")
+    data = (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if len(data) > MAX_RECORD:
+        raise CodegenError("report exceeds 64 MiB; narrow the selected scope")
+    _write_output(path, data, overwrite=False)
+    print(json.dumps({"report": str(path), "format": result["format"], "status": result.get("status", "written")}, ensure_ascii=False))
 
 
 def inventory_resources(client: Path, output: Path, key_env: str) -> dict:
@@ -503,6 +518,10 @@ def wait_for_network_version(capture: Path, timeout: float = 600.0) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ebon-dumper")
     commands = parser.add_subparsers(dest="command", required=True)
+    update = commands.add_parser("prepare-profile-update", help="bind a new executable hash and clear stale addresses; runtime validation remains required")
+    update.add_argument("--exe", required=True)
+    update.add_argument("--profile", required=True, help="previous version's layout template")
+    update.add_argument("--out", required=True, help="new profile outside the client installation")
     character_request = commands.add_parser("capture-character", help="load, export and audit a table-selected player class using an initialized opt-in dumper")
     character_request.add_argument("--capture", required=True, help="root directory of the initialized character-loader capture")
     character_request.add_argument("--source", required=True, help="finished F10 resource directory containing DT_Character")
@@ -517,6 +536,32 @@ def main(argv: list[str] | None = None) -> int:
     gameplay.add_argument("--capture", required=True, action="append", help="finished F10 resources/res_N directory; repeat to compare captures")
     gameplay.add_argument("--out", help="new JSON report outside all source captures")
     gameplay.add_argument("--skip-network", action="store_true", help="inspect resource bodies only")
+    case = commands.add_parser("export-gameplay-case", help="export marked before/after gameplay values and the observed differences")
+    case.add_argument("--before", required=True, help="F10 capture or recovered body directory before the operation")
+    case.add_argument("--after", required=True, help="F10 capture or recovered body directory after the operation")
+    case.add_argument("--scenario", required=True, help="same operation name in the reference and test runs")
+    case.add_argument("--target", default="", help="Unreal object or package path prefix")
+    case.add_argument("--category", default="")
+    case.add_argument("--field", action="append", default=[], help="JSON pointer into the resource row values; repeat to narrow the comparison")
+    case.add_argument("--stage", action="append", default=[], help="ordered MintServer trace checkpoint; defaults to the scenario")
+    case.add_argument("--character", help="include existing DT_Character and configuration audit of the after capture")
+    case.add_argument("--network-capture", help="include byte-verified network metadata from a separate same-build capture")
+    case.add_argument("--out", required=True)
+    verify_case = commands.add_parser("verify-gameplay-case", help="compare MintServer client observations and ordered server checkpoints with a reference")
+    verify_case.add_argument("--reference", required=True)
+    verify_case.add_argument("--test", required=True)
+    verify_case.add_argument("--trace", required=True, help="EbonServerTrace-v1 test checkpoint JSON from your server")
+    verify_case.add_argument("--out", required=True)
+    diff = commands.add_parser("compare-client-builds", help="report observed changes to RPC signatures, runtime indices and resource table rows")
+    diff.add_argument("--before", required=True, help="older validated reflection capture")
+    diff.add_argument("--after", required=True, help="newer validated reflection capture")
+    diff.add_argument("--before-resources", help="older F10 resource snapshot for table comparison")
+    diff.add_argument("--after-resources", help="newer F10 resource snapshot for table comparison")
+    diff.add_argument("--target", default="", help="table object or package path prefix")
+    diff.add_argument("--category", default="")
+    diff.add_argument("--after-profile", help="new build's INI, for the revalidation checklist")
+    diff.add_argument("--runtime-network", action="store_true", help="revalidate and compare observed indices and handles")
+    diff.add_argument("--out", required=True)
     feature_audit = commands.add_parser("verify-feature-capture", help="audit actual feature tables, instances and runtime menu RPC indices")
     feature_audit.add_argument("--capture", required=True, help="finished F10 resources/res_N directory")
     battle = commands.add_parser("export-battle-assets", help="preserve original package bytes for captured character/skill references")
@@ -549,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     bodies = commands.add_parser("export-resource-bodies", help="publish existing F10 bodies as separate files; keep JSONL indexes metadata-only")
     bodies.add_argument("--capture", required=True, help="finished F10 resources/res_N directory (partial failed captures are preserved as partial)")
     bodies.add_argument("--out", required=True, help="new output outside the original capture")
+    bodies.add_argument("--recover-interrupted", action="store_true",
+                        help="recover validated bodies from a stopped capture with an unfinished state")
     bodies.add_argument("--max-files", type=int, default=100000)
     bodies.add_argument("--max-file-mb", type=int, default=512)
     bodies.add_argument("--max-total-mb", type=int, default=4096)
@@ -559,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle.add_argument("--out", required=True, help="new output outside the client/captures")
     bundle.add_argument("--capture", action="append", default=[], help="successful F10 resources/res_N directory; repeat to preserve snapshots")
     bundle.add_argument("--include", action="append", help="optional case-insensitive path glob; repeat (filters unnamed chunks too)")
+    bundle.add_argument("--case-missing-assets", help="preserve disk packages for references without bodies in an EbonGameplayCase-v1")
     bundle.add_argument("--all", action="store_true", help="also preserve loose/Pak files with unknown extensions")
     bundle.add_argument("--key-env", default="EBON_AES_KEY")
     bundle.add_argument("--max-files", type=int, default=100000)
@@ -609,6 +657,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "export-gameplay-case":
+            result = export_gameplay_case(args.before, args.after, scenario=args.scenario, target=args.target,
+                                          category=args.category, fields=args.field, stages=args.stage,
+                                          character=args.character, network_capture=args.network_capture)
+            _write_report(args.out, result, (args.before, args.after, args.network_capture))
+            return 0 if result["changes"] else 1
+        if args.command == "verify-gameplay-case":
+            reference, test, trace = (_json(Path(path)) for path in (args.reference, args.test, args.trace))
+            result = verify_gameplay_case(reference, test, trace)
+            _write_report(args.out, result, [case[step]["capture"] for case in (reference, test) for step in ("before", "after")])
+            return 0 if result["success"] else 1
+        if args.command == "compare-client-builds":
+            result = compare_client_builds(args.before, args.after, before_resources=args.before_resources,
+                                           after_resources=args.after_resources, target=args.target, category=args.category,
+                                           after_profile=args.after_profile, include_runtime=args.runtime_network)
+            _write_report(args.out, result, (args.before, args.after, args.before_resources, args.after_resources))
+            return 0
+        if args.command == "prepare-profile-update":
+            result = prepare_profile_update(Path(args.exe), Path(args.profile), Path(args.out))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "merge-sdk-captures":
             result=merge_sdk_captures(args.capture,args.out,args.scene)
             print(json.dumps(result['summary'],ensure_ascii=False,indent=2));return 0
@@ -677,10 +746,24 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "preserved" else 1
         if args.command == "dump-res":
-            if args.all and args.include:
+            patterns = args.include
+            if args.case_missing_assets:
+                if args.all or patterns:
+                    raise ContainerError("--case-missing-assets cannot be combined with --all or --include")
+                case = _json(Path(args.case_missing_assets))
+                if not isinstance(case, dict) or case.get("format") != "EbonGameplayCase-v1":
+                    raise ContainerError("expected an EbonGameplayCase-v1 report")
+                packages = case.get("missing_packages")
+                if not isinstance(packages, list) or not 1 <= len(packages) <= 4096:
+                    raise ContainerError("case must contain 1..4096 missing package paths")
+                packages = [_package(path) for path in packages]
+                if not all(packages):
+                    raise ContainerError("invalid case package path")
+                patterns = package_file_patterns(dict.fromkeys(packages))
+            if args.all and patterns:
                 raise ContainerError("--all and --include are mutually exclusive")
             result = dump_resources(Path(args.client), Path(args.out), key=os.environ.get(args.key_env),
-                                    decompressor=decoder, patterns=args.include, all_files=args.all,
+                                    decompressor=decoder, patterns=patterns, all_files=args.all,
                                     captures=[Path(path) for path in args.capture],
                                     limits=BundleLimits(args.max_files, args.max_file_mb, args.max_total_mb,
                                                         args.max_manifest_mb, args.timeout_seconds))
@@ -691,7 +774,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "export-resource-bodies":
             result = export_resource_bodies(Path(args.capture), Path(args.out),
                                            BundleLimits(args.max_files, args.max_file_mb, args.max_total_mb,
-                                                        args.max_manifest_mb, args.timeout_seconds))
+                                                        args.max_manifest_mb, args.timeout_seconds),
+                                           recover_interrupted=args.recover_interrupted)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             if not result["success"]:
                 return 2
@@ -770,7 +854,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.network_version_wait_seconds,
                 use_hotkey_publisher=publisher_mode,
             )
-    except (CodegenError, ContainerError, OSError) as exc:
+    except (CodegenError, ContainerError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 2

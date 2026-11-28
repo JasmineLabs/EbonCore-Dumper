@@ -63,7 +63,7 @@ Windows 占用固定目录时，完整新版保存在同级 `CppSDK.ready_*`，�
 
 ### 资源正文
 
-等待日志显示 `F10 resource dump ready`，在目标游戏或对应 EbonCore 日志窗口前台按 F10；也可通过 `tools/request_resource_capture.ps1` 请求采集。
+模块校验后看到 `F10 resource dump ready`，可在游戏或对应 EbonCore 日志窗口前台按 F10。文件请求 `tools/request_resource_capture.ps1` 支持标记操作和指定采集范围。可用 `export-gameplay-case` 生成前后差分，用 `verify-gameplay-case` 结合自有服务器日志验收，用 `compare-client-builds` 对照版本变化。 [玩法采集与验收](docs/USAGE.md#用官服快照建立-mintserver-验收用例)
 
 ```text
 out/reflection/your_capture/resources/res_1/

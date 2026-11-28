@@ -226,11 +226,13 @@ class DllCaptureTests(unittest.TestCase):
             self.assertIn("metadata is not ready", (root / "fixture.log").read_text(encoding="utf-8"))
 
 
-    def test_resource_watcher_repeats_without_overwriting_startup_capture(self):
+    def test_resource_watcher_serves_requests_before_initial_sdk_capture(self):
         with tempfile.TemporaryDirectory(prefix="ebon-dll-resources-") as temporary:
             output = self.run_capture(Path(temporary), "resources")
             startup = json.loads((output / "dump_state.json").read_text(encoding="utf-8"))
-            self.assertTrue(startup["success"])
+            self.assertEqual(startup["phase"], "sdk_hotkey")
+            self.assertFalse(startup["success"])
+            self.assertFalse((output / "objects.jsonl").exists())
             for serial in (1, 2):
                 capture = output / "resources" / f"res_{serial}"
                 state = json.loads((capture / "resource_state.json").read_text(encoding="utf-8"))
@@ -239,6 +241,12 @@ class DllCaptureTests(unittest.TestCase):
                 self.assertEqual(state["resources"], 0)
                 self.assertTrue((capture / "reflection" / "objects.jsonl").is_file())
                 self.assertTrue((capture / "character_skins" / "resources.jsonl").is_file())
+                details = json.loads((capture / "resource_capture_info.json").read_text(encoding="utf-8"))
+                if serial == 1:
+                    self.assertEqual((details["scenario"], details["step"], details["target"]),
+                                     ("swap", "before", "/Game/Missing"))
+                else:
+                    self.assertEqual(details["target"], "")
             self.assertFalse((output / "resource_capture.request").exists())
 
 

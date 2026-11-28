@@ -112,6 +112,24 @@ class ResourceBodyTests(unittest.TestCase):
             self.assertEqual(state["status"], "complete_with_unresolved")
             self.assertEqual(state["partial_resources"], 1)
 
+    def test_interrupted_export_recovers_complete_records_before_the_truncated_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            capture = self.fixture(root, success=False, orphan=True)
+            state_path = capture / "resource_state.json"
+            state_path.write_text(json.dumps({"format": "EbonResources-v1", "status": "collecting", "success": False}))
+            manifest = capture / "resource_manifest.jsonl"
+            with manifest.open("ab") as stream:
+                stream.write(b'{"object": "/Game/Incompl')
+            (capture / "data" / "empty.jsonl").touch()
+            source = manifest.read_bytes()
+            result = export_resource_bodies(capture, root / "recovered", recover_interrupted=True)
+            self.assertEqual(result["status"], "complete_with_unresolved")
+            self.assertEqual(result["resources"], 2)
+            self.assertEqual(result["recovered_partial_resources"], 1)
+            self.assertEqual(len(result["errors"]), 2)
+            self.assertEqual(manifest.read_bytes(), source)
+
     def test_refuses_input_overlap_nonempty_output_and_active_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); capture = self.fixture(root)

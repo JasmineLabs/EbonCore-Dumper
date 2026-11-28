@@ -82,7 +82,7 @@ F5 由日志终端读取自己的控制台输入队列，写入 `<采集目录>/
 
 F5 使用独立的 `sdk_timeout_seconds=600` 采集预算。每个类型读取前刷新元数据缓存，读取后复核类型头；已销毁、已替换、属性不完整以及依赖未验证基类的类型被剔除，具体路径记录在快照与正文清单的 `excluded_types` 中。默认最多允许 5% 的类型被剔除，超限或全局布局失败仍报告失败。普通自动采集和资源导出继续使用各自的校验流程。
 
-`sdk_hotkey=0` 恢复注入后自动采集，专用 gameplay/friend/character profile 使用此设置以自动初始化采样器或角色加载器。标准模式的 F8/F10 就绪提示在首次 F5 采集完成后出现；F9 AES 扫描独立运行。`--wait-aes --no-sdk` 的 AES 专用启动流程直接等待 F9 扫描结果，无需先按 F5。
+`sdk_hotkey=0` 启动首次自动反射采集，专用 gameplay/friend/character profile 使用此设置初始化采样器或角色加载器。模块校验成功后 F10 和 F9 分别启动各自的监听。F8 在采样入口经反射校验并安装后就绪。`--wait-aes --no-sdk` 的 AES 专用启动流程直接等待 F9 扫描结果。
 
 ### 3. 外部只读采集（无保护/离线环境）
 
@@ -166,21 +166,23 @@ python tools/ebon_cli.py wait-aes --capture out/reflection/<本次目录> --seco
 
 ### 6. F10 导出资源配置值
 
-快捷键误判修复版位于 `build/candidate-focused-runtime-f10-logfix`。它会接受游戏窗口或 PID 配对的 EbonCore 日志窗口为前台，并读取按键事件边沿。为了在大场景导出更多值，先用独立资源预算 profile 启动注入器（必须在启动游戏前运行命令）：
+F10 可以在游戏窗口或该进程对应的 EbonCore 日志窗口前台触发。用独立资源预算 profile 采集大场景时，可从隔离构建启动。
 
 ```powershell
 $Capture = Join-Path (Get-Location) ("out\reflection\resource_f10_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
+cmd /c build_native.bat build-test\dumper-resource
 python tools\ebon_cli.py inject-and-dump `
-  --injector build/candidate-focused-runtime-f10-logfix/EbonDebugInject.exe `
-  --dumper build/candidate-focused-runtime-f10-logfix/EbonDumper.dll `
+  --injector build-test/dumper-resource/EbonDebugInject.exe `
+  --dumper build-test/dumper-resource/EbonDumper.dll `
   --profile profiles/nte-ue5-resource-export.ini --dump-out $Capture `
   --log out/ebon_inject_f10.log --seconds 900 --no-sdk
 ```
 
-等待日志显示 **`F10 resource dump ready`**。游戏窗口或该进程对应的 EbonCore 日志窗口前台时按 **F10**。若想用文件请求，另一个 PowerShell 窗口运行：
+模块校验通过后会显示 **`F10 resource dump ready`**，此时即可按 F10。文件请求也可附带场景、步骤、标签、对象路径及分类。
 
 ```powershell
 .\tools\request_resource_capture.ps1 -Capture $Capture
+.\tools\request_resource_capture.ps1 -Capture $Capture -Scenario swap -Step before -Label '换角前' -Target $ObjectPath
 ```
 
 每次生成：
@@ -188,6 +190,8 @@ python tools\ebon_cli.py inject-and-dump `
 ```text
 out/reflection/<本次采集>/resources/res_N/
 ├─ resource_state.json         # 成功/失败、条目数、未解析项、分类覆盖
+├─ resource_capture_info.json  # 客户端指纹、采集开始时间、操作标签和范围
+├─ capture_pipeline.json      # 反射、写盘、资源正文和网络阶段的耗时
 ├─ resource_manifest.jsonl     # 资源对象 → 数据文件 → 分类
 ├─ data/                      # DataTable 实际行值、DataAsset 配置、文本候选
 ├─ characters/                # 角色、等级、突破、觉醒、装备、技能
@@ -220,6 +224,43 @@ python tools/ebon_cli.py export-resource-bodies `
 ```
 
 `export-resource-bodies` 会检查正文 JSONL 和对象身份，保留原字节及 SHA-256；索引继续只保存路径和元数据。失败采集中已经写出但尚未进入索引的有效正文，放入 `other_assets/data/`，并标记 `partial=true`、`indexed_in_source=false`。状态写入 `resource_bodies_state.json`，保留原采集的失败、未解析和默认对象信息，**不补造缺失内容**。退出码：0 无未解决项，1 正文已导出但原采集不完整/仍有未解析项，2 导出失败或没有正文。默认预算：100,000 个正文副本、单文件 512 MiB、正文合计 4 GiB、元数据 64 MiB、1,800 秒。
+
+客户端已退出且状态仍显示 `collecting` 时，原命令加 `--recover-interrupted` 可以重新验证并导出可读正文。截断的索引尾行和无法解析的孤立正文会记录在恢复报告中。重新采集走新的 `res_N`。定向请求可指定 `-Target` 匹配 Unreal 对象路径、类路径或包目录，也可用 `-Category maps`、`story_quests`、`characters` 等分类筛选。定向导出仍需扫描当前反射清单，请在目标状态稳定后发起，等本次采集结束再改变场景。文件请求在上一轮 F10 运行时可以排队一条。
+
+#### 用官服快照建立 MintServer 验收用例
+
+在同一个客户端版本下，在官服做两次定向采集，分别标记 `before` 和 `after`。生成参考用例时，`--target` 匹配清单里的对象路径，也可以改用 `--category`。
+
+```powershell
+python tools/ebon_cli.py export-gameplay-case --scenario swap --target $ObjectPath `
+  --before $OfficialBefore --after $OfficialAfter --field /CurrentRoleId `
+  --stage swap_processed --stage state_sent --out out/reports/swap-reference.json
+```
+
+`--field` 使用 JSON Pointer，相对于正文记录的 `values`，可重复传入。省略时比较同一对象或表行的所有顶层字段。报告包含原始来源、正文 SHA-256、已观测值以及未能对照的字段和表行。可用 `--character` 附带角色审计，或用 `--network-capture` 从同构建快照复核网络字段索引和复制句柄。报告中的 `missing_packages` 来自有路径、缺正文的资产引用，可交给 `dump-res --case-missing-assets out/reports/swap-reference.json` 定向提取磁盘包。该流程保全包与 sidecar，通用 cooked 属性解码仍需相应解析器。
+
+在 MintServer 上复现同样的前置条件和操作，用同一组参数生成 `swap-test.json`。从自有服务端日志整理本次测试的顺序和结果，记录格式为 `EbonServerTrace-v1`。每个用例阶段保留一条检查点，`direction` 和 `message` 可选。
+
+```json
+{
+  "format": "EbonServerTrace-v1",
+  "scenario": "swap",
+  "build_sha256": "<客户端 SHA-256>",
+  "events": [
+    {"stage": "swap_processed", "status": "passed", "direction": "client_to_server"},
+    {"stage": "state_sent", "status": "passed", "direction": "server_to_client"}
+  ]
+}
+```
+
+```powershell
+python tools/ebon_cli.py verify-gameplay-case --reference out/reports/swap-reference.json `
+  --test out/reports/swap-test.json --trace out/reports/swap-trace.json --out out/reports/swap-verification.json
+```
+
+验证报告检查阶段顺序和参考用例中实际观测到的前后值。`matched` 表示这些检查点与字段一致，包级映射仍为 `packet_mapping_verified=false`。
+
+新客户端适配完成后，用 `compare-client-builds --before <旧反射快照> --after <新反射快照> --after-profile <新INI> --out <新报告>` 对照 RPC 签名和待复核入口。传入 `--runtime-network` 时逐字节复核后比较实际网络字段索引和复制句柄。通过 `--before-resources`、`--after-resources` 及 `--target` 或 `--category` 对照表行。仅一侧出现的记录以观测范围差异列出。
 
 采集当前已加载资源。进入地图、角色、抽卡、活动或任务界面后可以再次按 F10 补采，每次创建新目录。地图输出是场景对象与组件的反射值（包括可反射坐标及引用），不是完整 `.umap` 或全地图碰撞/导航。Lua VM、未加载的 World Partition cell 不在此路径的覆盖内；二进制资源与磁盘脚本走下节 `dump-res`。
 
