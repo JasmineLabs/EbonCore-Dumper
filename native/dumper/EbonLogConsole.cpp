@@ -12,6 +12,7 @@ struct ConsoleInput {
     DWORD mode=0;
     bool active=false;
     bool sdkDown=false;
+    bool liveSdkDown=false;
     bool aesDown=false;
 };
 
@@ -39,7 +40,8 @@ void closeConsoleInput(ConsoleInput& input) {
 }
 
 // Returns true when the viewer should stop (Ctrl+C, since processed input is off).
-bool drainInput(ConsoleInput& input,const std::filesystem::path& requestDir,unsigned& queued) {
+bool drainInput(ConsoleInput& input,const std::filesystem::path& requestDir,unsigned& queued,
+                std::uint64_t& liveSdkQueued) {
     bool quit=false;
     for(;;) {
         INPUT_RECORD record{};
@@ -47,24 +49,30 @@ bool drainInput(ConsoleInput& input,const std::filesystem::path& requestDir,unsi
         if(!PeekConsoleInputW(input.handle,&record,1,&count)||count==0)break;
         if(!ReadConsoleInputW(input.handle,&record,1,&count))break;
         if(record.EventType==FOCUS_EVENT&&!record.Event.FocusEvent.bSetFocus){
-            input.sdkDown=input.aesDown=false;
+            input.sdkDown=input.liveSdkDown=input.aesDown=false;
         }
         if(record.EventType!=KEY_EVENT)continue;
         const auto& key=record.Event.KeyEvent;
         if(key.bKeyDown&&key.uChar.AsciiChar==3){quit=true;break;}
         const bool sdk=key.wVirtualKeyCode==VK_F5;
-        if(!sdk&&key.wVirtualKeyCode!=VK_F9)continue;
-        auto& down=sdk?input.sdkDown:input.aesDown;
+        const bool liveSdk=key.wVirtualKeyCode==VK_F6;
+        if(!sdk&&!liveSdk&&key.wVirtualKeyCode!=VK_F9)continue;
+        auto& down=sdk?input.sdkDown:(liveSdk?input.liveSdkDown:input.aesDown);
         const bool pressed=key.bKeyDown&&!down;
         down=key.bKeyDown!=FALSE;
         if(!pressed||requestDir.empty())continue;
         try {
             std::filesystem::create_directories(requestDir);
-            ebon::save(requestDir/(sdk?"sdk_dump.request":"aes_hunt.request"),"");
+            if(liveSdk){
+                const auto serial=liveSdkQueued+1;
+                ebon::save(requestDir/("sdk_live_toggle_"+std::to_string(serial)+".request"),"");
+                liveSdkQueued=serial;
+            }else ebon::save(requestDir/(sdk?"sdk_dump.request":"aes_hunt.request"),"");
             ++queued;
-            ebon::console::emitRaw(sdk?"F5 queued for Dump SDK.\r\n":"F9 queued for the AES key hunt.\r\n","success");
+            ebon::console::emitRaw(liveSdk?"F6 queued to start or stop unlimited SDK capture.\r\n":
+                                   (sdk?"F5 queued for Dump SDK.\r\n":"F9 queued for the AES key hunt.\r\n"),"success");
         } catch(const std::exception& e) {
-            ebon::console::emitRaw(std::string(sdk?"F5":"F9")+" request failed: "+e.what()+"\r\n","error");
+            ebon::console::emitRaw(std::string(liveSdk?"F6":(sdk?"F5":"F9"))+" request failed: "+e.what()+"\r\n","error");
         }
     }
     return quit;
@@ -77,7 +85,13 @@ static void startSdkPublisher(const std::filesystem::path& capture,const std::fi
     wchar_t executable[32768]{},python[32768]{};
     const auto length=GetModuleFileNameW(nullptr,executable,32768);
     if(!length||length>=32768)return;
-    const auto root=std::filesystem::path(executable).parent_path().parent_path();
+    auto root=std::filesystem::path(executable).parent_path();
+    // Isolated builds may live several levels below the repository root.
+    while(!std::filesystem::is_regular_file(root/"tools"/"watch_sdk.py")){
+        const auto parent=root.parent_path();
+        if(parent.empty()||parent==root)break;
+        root=parent;
+    }
     const auto script=root/"tools"/"watch_sdk.py";
     const auto found=SearchPathW(nullptr,L"python.exe",nullptr,32768,python,nullptr);
     if(!std::filesystem::is_regular_file(script)||!found||found>=32768){
@@ -120,11 +134,12 @@ int wmain(int argc,wchar_t** argv) {
     if(!inputReady)
         ebon::console::emitRaw("Console input unavailable: mouse selection and scrolling use the host defaults.\r\n","warn");
     if(!requestDir.empty()&&!hotkeyReady)
-        ebon::console::emitRaw("F5/F9 hotkeys unavailable: cannot open this console's input queue.\r\n","warn");
+        ebon::console::emitRaw("F5/F6/F9 hotkeys unavailable: cannot open this console's input queue.\r\n","warn");
     else if(hotkeyReady)
-        ebon::console::emitRaw("F5: Dump SDK from this window.\r\nF9: start the AES key hunt from this window.\r\n");
+        ebon::console::emitRaw("F5: Dump SDK from this window.\r\nF6: start or stop unlimited SDK capture.\r\nF9: start the AES key hunt from this window.\r\n");
     std::uint64_t offset=0;
     unsigned queued=0;
+    std::uint64_t liveSdkQueued=0;
     std::string pending;
     bool exited=false;
     for(;;){
@@ -169,7 +184,7 @@ int wmain(int argc,wchar_t** argv) {
         HANDLE waits[2]={target,hotkey.active?hotkey.handle:nullptr};
         const DWORD status=WaitForMultipleObjects(hotkey.active?2:1,waits,FALSE,100);
         if(status==WAIT_OBJECT_0)exited=true;
-        else if(status==WAIT_OBJECT_0+1&&drainInput(hotkey,requestDir,queued))break;
+        else if(status==WAIT_OBJECT_0+1&&drainInput(hotkey,requestDir,queued,liveSdkQueued))break;
         else if(status==WAIT_FAILED)exited=WaitForSingleObject(target,100)==WAIT_OBJECT_0;
     }
     closeConsoleInput(hotkey);

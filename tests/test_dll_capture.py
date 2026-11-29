@@ -45,8 +45,10 @@ if not k.AttachConsole(int(sys.argv[1])):
 h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
 if h == w.HANDLE(-1).value:
     raise ctypes.WinError(ctypes.get_last_error())
-records = (Record * 5)()
-for row, (vk, down) in zip(records, [(0x74, True), (0x74, True), (0x74, False), (0x78, True), (0x78, False)]):
+records = (Record * 10)()
+for row, (vk, down) in zip(records, [(0x74, True), (0x74, True), (0x74, False),
+                                    (0x78, True), (0x78, False), (0x75, True),
+                                    (0x75, True), (0x75, False), (0x75, True), (0x75, False)]):
     row.kind = 1
     row.event.key = Key(down, 4 if down else 1, vk, 0, "\0", 0)
 written = w.DWORD()
@@ -60,8 +62,8 @@ while True:
     if not k.ReadConsoleOutputCharacterW(h, screen, len(screen) - 1, Coord(0, 0), ctypes.byref(written)):
         raise ctypes.WinError(ctypes.get_last_error())
     text = screen[:written.value]
-    if "F5 queued" in text and "F9 queued" in text:
-        print(json.dumps({"f5": text.count("F5 queued"), "f9": text.count("F9 queued")}))
+    if "F5 queued" in text and "F9 queued" in text and text.count("F6 queued") >= 2:
+        print(json.dumps({"f5": text.count("F5 queued"), "f6": text.count("F6 queued"), "f9": text.count("F9 queued")}))
         break
     if time.monotonic() >= deadline:
         raise RuntimeError("Console did not display both hotkey requests")
@@ -88,6 +90,30 @@ class DllCaptureTests(unittest.TestCase):
         log = (root / "fixture.log").read_text(encoding="utf-8") if (root / "fixture.log").is_file() else ""
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log)
         return output
+
+    def test_updated_hash_binding_still_requires_validated_reflection(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-hash-bound-") as temporary:
+            output = self.run_capture(Path(temporary), "hash_bound")
+            binding = json.loads((output / "module_validation.json").read_text())
+            state = json.loads((output / "dump_state.json").read_text())
+            self.assertEqual(binding["status"], "matched")
+            self.assertEqual(binding["expected_sha256"], binding["actual_sha256"])
+            self.assertFalse(binding["layout_verified"])
+            self.assertTrue(state["success"])
+            self.assertTrue(state["layout_verified"])
+            self.assertTrue(state["property_layout_verified"])
+
+    def test_hash_mismatch_preserves_both_fingerprints_without_starting_capture(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-hash-mismatch-") as temporary:
+            output = self.run_capture(Path(temporary), "hash_mismatch")
+            binding = json.loads((output / "module_validation.json").read_text())
+            state = json.loads((output / "dump_state.json").read_text())
+            self.assertEqual(binding["status"], "profile_mismatch")
+            self.assertEqual(binding["expected_sha256"], "0" * 64)
+            self.assertEqual(len(binding["actual_sha256"]), 64)
+            self.assertIn(binding["actual_sha256"], state["errors"][0])
+            self.assertFalse(state["success"])
+            self.assertFalse((output / "objects.jsonl").exists())
 
     def test_dll_discovers_collects_and_generates_sdk(self):
         with tempfile.TemporaryDirectory(prefix="ebon-dll-complete-") as temporary:
@@ -122,6 +148,53 @@ class DllCaptureTests(unittest.TestCase):
             listener = json.loads((output / "sdk_hotkey_state.json").read_text())
             self.assertEqual(listener["runs"], 3)
             self.assertTrue(listener["last_success"])
+
+    def test_f6_capture_ignores_f5_timeout_and_stops_on_second_press(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-sdk-live-") as temporary:
+            output = self.run_capture(Path(temporary), "sdk_live_cancel")
+            live = json.loads((output / "sdk_live_state.json").read_text())
+            listener = json.loads((output / "sdk_hotkey_state.json").read_text())
+            self.assertEqual(live["status"], "stopped")
+            self.assertEqual(live["key"], "F6")
+            self.assertEqual(live["runs"], 1)
+            self.assertFalse(live["last_success"])
+            self.assertEqual(listener["status"], "armed")
+            stopped = json.loads((output / "dump_state.cancelled_1.json").read_text())
+            self.assertEqual(stopped["status"], "cancelled")
+            self.assertTrue(stopped["unbounded_capture"])
+
+    def test_f6_unbounded_capture_completes_and_generates_sdk(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-sdk-live-complete-") as temporary:
+            root = Path(temporary)
+            output = self.run_capture(root, "sdk_live_complete")
+            live = json.loads((output / "sdk_live_state.json").read_text())
+            listener = json.loads((output / "sdk_hotkey_state.json").read_text())
+            capture = json.loads((output / "dump_state.json").read_text())
+            self.assertEqual(live["status"], "complete")
+            self.assertTrue(live["last_success"])
+            self.assertEqual(listener["runs"], 1)
+            self.assertTrue(listener["last_success"])
+            self.assertTrue(capture["unbounded_capture"])
+            self.assertIsNone(capture["capture_timeout_seconds"])
+            progress = capture["network_scan_progress"]
+            scan = json.loads((output / "network_metadata.json").read_text())["runtime_scan"]
+            self.assertEqual(progress["nodes"], scan["nodes"])
+            self.assertEqual(progress["pending_nodes"], 0)
+            self.assertEqual(progress["traversal_bytes"], scan["traversal_bytes"])
+            generate_sdk(output, root / "sdk")
+            self.assertTrue((root / "sdk" / "SDK.hpp").is_file())
+
+    def test_f6_can_cancel_a_repeat_capture_after_f5_startup(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-sdk-live-repeat-") as temporary:
+            output = self.run_capture(Path(temporary), "sdk_live_repeat_cancel")
+            live = json.loads((output / "sdk_live_state.json").read_text())
+            listener = json.loads((output / "sdk_hotkey_state.json").read_text())
+            snapshot = json.loads((output / "sdk_snapshot_1" / "dump_state.json").read_text())
+            self.assertEqual(live["status"], "stopped")
+            self.assertEqual(live["runs"], 1)
+            self.assertEqual(listener["runs"], 2)
+            self.assertFalse(listener["last_success"])
+            self.assertEqual(snapshot["status"], "cancelled")
 
     @unittest.skipUnless(CONSOLE.is_file(), "build the log console first")
     def test_log_console_generates_and_updates_cpp_sdk_body_without_injection_cli(self):
@@ -196,16 +269,18 @@ class DllCaptureTests(unittest.TestCase):
                                         creationflags=subprocess.CREATE_NO_WINDOW)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 deadline = time.monotonic() + 5
-                while not ((root / "sdk_dump.request").is_file() and (root / "aes_hunt.request").is_file()):
+                live_requests = (root / "sdk_live_toggle_1.request", root / "sdk_live_toggle_2.request")
+                while not ((root / "sdk_dump.request").is_file() and (root / "aes_hunt.request").is_file()
+                           and all(path.is_file() for path in live_requests)):
                     self.assertIsNone(viewer.poll(), "log console exited before queuing the hotkeys")
-                    self.assertLess(time.monotonic(), deadline, "F5/F9 did not queue their request files")
+                    self.assertLess(time.monotonic(), deadline, "F5/F6/F9 did not queue their request files")
                     time.sleep(0.05)
                 time.sleep(0.1)
             finally:
                 viewer.terminate()
                 stdout, stderr = viewer.communicate(timeout=5)
             counts = json.loads(result.stdout)
-            self.assertEqual(counts, {"f5": 1, "f9": 1}, stdout + stderr)
+            self.assertEqual(counts, {"f5": 1, "f6": 2, "f9": 1}, stdout + stderr)
 
     def test_dll_missing_layout_times_out_with_diagnostics(self):
         with tempfile.TemporaryDirectory(prefix="ebon-dll-missing-") as temporary:

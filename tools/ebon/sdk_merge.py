@@ -1,4 +1,5 @@
 """Merge verified same-build reflection scenes, retaining disagreements and evidence provenance."""
+from collections import Counter, defaultdict
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -8,11 +9,16 @@ from .sdk_codegen import CodegenError, _validate_dump
 from .reflection_evidence import replay_alignments, replay_property_targets
 
 
+def _field_layout(field):
+    flags = field.get('flags')
+    return (field['name'], field.get('type'), field.get('offset'), field.get('element_size'),
+            field.get('array_dim'), int(flags, 0) if isinstance(flags, str) else flags)
+
+
 def layout_signature(owner):
     number=lambda v:int(v,0) if isinstance(v,str) else v
     keys=('kind','name','size','parameter_size','super','flags')
-    fields=sorted((tuple(number(f.get(k)) if k=='flags' else f.get(k) for k in ('name','type','offset','element_size','array_dim','flags'))
-                   for f in owner['fields']),key=lambda f:f[0])
+    fields=Counter(_field_layout(field) for field in owner['fields'])
     return tuple(number(owner.get(k)) if k=='flags' else owner.get(k) for k in keys),fields,owner.get('enum_values',[])
 
 
@@ -66,8 +72,13 @@ def merge_sdk_captures(captures,output,scenes=None):
             elif previous is not None:
                 combined=deepcopy(owner)
                 _enrich(combined,previous,path,changes,semantic_conflicts)
-                previous_fields={f['name']:f for f in previous['fields']}
-                for f in combined['fields']:_enrich(f,previous_fields[f['name']],path+'.'+f['name'],changes,semantic_conflicts)
+                previous_fields = defaultdict(list)
+                for field in previous['fields']:
+                    previous_fields[_field_layout(field)].append(field)
+                for field in combined['fields']:
+                    matches = previous_fields[_field_layout(field)]
+                    if len(matches) == 1:
+                        _enrich(field, matches[0], path+'.'+field['name'], changes, semantic_conflicts)
                 accepted[path]=combined
             else:accepted[path]=owner
             provenance.setdefault(path,[]).append(str(source))

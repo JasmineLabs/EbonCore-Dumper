@@ -249,7 +249,7 @@ InjectResult injectInto(HANDLE h, const std::wstring& dll, DWORD waitMs) {
     return InjectResult::Ok;
 }
 
-InjectResult attempt(DWORD pid) {
+InjectResult attempt(DWORD pid, ULONGLONG age, int& lastSkippedMods) {
     HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                            PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
                            PROCESS_VM_READ, FALSE, pid);
@@ -260,16 +260,23 @@ InjectResult attempt(DWORD pid) {
 
     int mods = moduleCount(pid);
     bool ace = aceLoaded(pid);
-    logLine("dbg", "game pid=%lu modules=%d aceLoaded=%d", pid, mods, ace ? 1 : 0);
 
     InjectResult res = InjectResult::Failed;
     if (ace) {
+        logLine("dbg", "game pid=%lu modules=%d aceLoaded=1", pid, mods);
         logLine("dbg", "SKIP: ACE already loaded, window missed");
         res = InjectResult::TooEarly;
     } else if (mods < gMinModules) {
-        logLine("dbg", "SKIP: only %d modules (< %d)", mods, gMinModules);
+        if (mods != lastSkippedMods) {
+            lastSkippedMods = mods;
+            logLine("dbg", "game pid=%lu modules=%d aceLoaded=0", pid, mods);
+            logLine("dbg", "SKIP: only %d modules (< %d)", mods, gMinModules);
+        }
         res = InjectResult::TooEarly;
     } else {
+        logLine("dbg", "game pid=%lu modules=%d aceLoaded=0", pid, mods);
+        logLine("dbg", "injecting now (+%llums, modules=%d, ace=%d)",
+                (unsigned long long)age, mods, ace ? 1 : 0);
         res = injectInto(h, gDumperDll, gWaitMs);
     }
 
@@ -279,20 +286,21 @@ InjectResult attempt(DWORD pid) {
 
 DWORD run() {
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)gSeconds * 1000;
-    int reported = 0;
+    int lastSkippedMods = -1;
     DWORD lastPid = 0;
     ULONGLONG firstSeen = 0;
     while (GetTickCount64() < deadline) {
         DWORD pid = findByName(gGameExe.c_str());
         if (!pid) {
             lastPid = 0;
-            reported = 0;
+            lastSkippedMods = -1;
             Sleep(1);
             continue;
         }
 
         if (pid != lastPid) {
             lastPid = pid;
+            lastSkippedMods = -1;
             firstSeen = GetTickCount64();
             std::wstring img = imageOf(pid);
             logLine("dbg", "game appeared pid=%lu (%ls)", pid, img.c_str());
@@ -300,30 +308,16 @@ DWORD run() {
 
         ULONGLONG age = GetTickCount64() - firstSeen;
         if (age < gInjectAfterMs) {
-            ++reported;
             Sleep(50);
             continue;
         }
-        if (reported != 0) {
-            logLine("dbg", "injecting now (+%llums, modules=%d, ace=%d)",
-                    (unsigned long long)age, moduleCount(pid),
-                    aceLoaded(pid) ? 1 : 0);
-        }
-        reported = -1000;
 
-        InjectResult r = attempt(pid);
+        InjectResult r = attempt(pid, age, lastSkippedMods);
         if (r == InjectResult::Ok) {
             ++gInjected;
             logLine("dbg", "DONE after %llums. Injected dumper runs inside the game.",
                     (unsigned long long)(GetTickCount64() - firstSeen));
             return pid;
-        }
-
-        if (reported > -1000 && reported < 30) {
-            ++reported;
-            logLine("dbg", "attempt %d: too early (modules=%d, +%llums since start)",
-                    reported, moduleCount(pid),
-                    (unsigned long long)(GetTickCount64() - firstSeen));
         }
         Sleep(r == InjectResult::TooEarly ? 50 : 300);
     }

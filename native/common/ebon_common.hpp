@@ -80,10 +80,12 @@ class MemoryReader {
 public:
     virtual ~MemoryReader()=default;
     virtual bool copy(std::uint64_t address,void* out,std::size_t size)const=0;
+    virtual bool copyUncached(std::uint64_t address,void* out,std::size_t size)const {return copy(address,out,size);}
     virtual std::vector<Region> regions(const Module& module)const=0;
     virtual bool executable(std::uint64_t address)const=0;
     virtual void refresh()const {}
     template<class T> bool get(std::uint64_t a,T& out)const {return copy(a,&out,sizeof(out));}
+    template<class T> bool getUncached(std::uint64_t a,T& out)const {return copyUncached(a,&out,sizeof(out));}
 };
 // Copy each metadata page once per capture pass. All reads still go through
 // the underlying reader's protection checks; cached bytes are private copies.
@@ -115,6 +117,9 @@ public:
         }
         return true;
     }
+    bool copyUncached(std::uint64_t address,void* output,std::size_t size)const override {
+        return source_.copyUncached(address,output,size);
+    }
     std::vector<Region> regions(const Module& module)const override{return source_.regions(module);}
     bool executable(std::uint64_t address)const override {
         if(address<0x10000)return false;
@@ -125,6 +130,52 @@ public:
         if(executable_.size()<maxPages)executable_[page]=result;
         return result;
     }
+};
+// Small per-type page cache backed by copyUncached so live validation reads
+// fresh UObject/FField pages without evicting SnapshotReader's FNamePool/code caches.
+class LivePageReader final:public MemoryReader {
+    const MemoryReader& source_;
+    static constexpr std::uint64_t pageSize=4096;
+    static constexpr std::size_t maxSlots=32;
+    struct Slot { std::uint64_t page=0; std::array<std::uint8_t,pageSize> bytes{}; };
+    mutable std::vector<Slot> slots_;
+    mutable std::size_t nextEvict_=0;
+public:
+    explicit LivePageReader(const MemoryReader& source):source_(source) {slots_.reserve(maxSlots);}
+    void reset()const {slots_.clear();nextEvict_=0;}
+    bool copy(std::uint64_t address,void* output,std::size_t size)const override {
+        if(!output||!size||address<0x10000||address+size<address)return false;
+        if(size>pageSize)return source_.copyUncached(address,output,size);
+        auto* target=static_cast<std::uint8_t*>(output);
+        while(size){
+            const auto page=address&~(pageSize-1),offset=address-page;
+            const auto count=std::min<std::size_t>(size,(std::size_t)(pageSize-offset));
+            const Slot* hit=nullptr;
+            for(const auto& slot:slots_)if(slot.page==page){hit=&slot;break;}
+            if(!hit){
+                std::array<std::uint8_t,pageSize> bytes{};
+                if(source_.copyUncached(page,bytes.data(),bytes.size())){
+                    if(slots_.size()<maxSlots){
+                        slots_.push_back({page,std::move(bytes)});
+                        hit=&slots_.back();
+                    }else{
+                        slots_[nextEvict_]={page,std::move(bytes)};
+                        hit=&slots_[nextEvict_];
+                        nextEvict_=(nextEvict_+1)%maxSlots;
+                    }
+                }
+            }
+            if(hit)std::memcpy(target,hit->bytes.data()+offset,count);
+            else if(!source_.copyUncached(address,target,count))return false;
+            address+=count;target+=count;size-=count;
+        }
+        return true;
+    }
+    bool copyUncached(std::uint64_t address,void* output,std::size_t size)const override {
+        return source_.copyUncached(address,output,size);
+    }
+    std::vector<Region> regions(const Module& module)const override {return source_.regions(module);}
+    bool executable(std::uint64_t address)const override {return source_.executable(address);}
 };
 class ProcessReader final:public MemoryReader {
     HANDLE process_=nullptr;

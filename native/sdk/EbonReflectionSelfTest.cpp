@@ -6,14 +6,14 @@ class Snapshot final:public ebon::MemoryReader {
     static constexpr std::uint64_t base=0x10000;
     std::vector<std::uint8_t> bytes=std::vector<std::uint8_t>(0x900000);
 public:
-    mutable std::size_t copyCalls=0,regionCalls=0,invalidReads=0;
+    mutable std::size_t copyCalls=0,regionCalls=0,invalidReads=0,executableCalls=0;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> deniedRanges;
     std::uint64_t regionSpan=0x1000;
     template<class T>void put(std::uint64_t a,T value){assert(a>=base&&a+sizeof(T)<=base+bytes.size());std::memcpy(bytes.data()+a-base,&value,sizeof(T));}
     void putBytes(std::uint64_t a,const void* p,std::size_t n){assert(a>=base&&a+n<=base+bytes.size());std::memcpy(bytes.data()+a-base,p,n);}
     bool copy(std::uint64_t a,void* p,std::size_t n)const override {++copyCalls;if(!p||a<base||a+n<a||a+n>base+bytes.size()){++invalidReads;return false;}for(const auto& range:deniedRanges)if(a<range.second&&a+n>range.first){++invalidReads;return false;}std::memcpy(p,bytes.data()+a-base,n);return true;}
     std::vector<ebon::Region> regions(const ebon::Module&)const override{++regionCalls;return {{0x10000,regionSpan,false,true}};}
-    bool executable(std::uint64_t p)const override{return p>=0x10800&&p<0x11000;}
+    bool executable(std::uint64_t p)const override{++executableCalls;return p>=0x10800&&p<0x11000;}
     static constexpr std::uint64_t module=0x10000,pool=0x10200,array=0x10300,block=0x30000,chunks=0x40000,items=0x41000,fieldClass=0x50000,field=0x51000;
     static constexpr std::uint64_t objClass=0x60000,objStruct=0x60100,objFunction=0x60200,objEnum=0x60300,objExample=0x60400,objActor=0x60500;
     int run(const std::filesystem::path& output) {
@@ -37,6 +37,24 @@ public:
         put(objExample+64,std::uint64_t(0));put(objExample+72,std::int32_t(0));put(objExample+76,std::int32_t(0));
         ebon::Module mod{module,0x1000,L"HTGame.exe",L"synthetic"};ebon::Reflection r(*this,c,mod);bool ok=r.collect();r.write(output,ok);
         if(!ok||r.types.empty()||!r.propertyCount){for(const auto& e:r.errors)std::cerr<<e<<"\n";return 1;}
+        auto unboundedConfig=c;
+        unboundedConfig.values["sdk_unbounded_capture"]="1";
+        unboundedConfig.values["max_objects"]=std::to_string(std::numeric_limits<std::int32_t>::max());
+        unboundedConfig.values["max_fields_per_type"]=std::to_string(std::numeric_limits<std::int64_t>::max());
+        unboundedConfig.values["auto_scan_max_mb"]=std::to_string(std::numeric_limits<std::int64_t>::max()/(1024*1024));
+        ebon::Reflection unbounded(*this,unboundedConfig,mod);
+        if(!unbounded.collect())return 48;
+        const auto unboundedOutput=output/"unbounded";
+        unbounded.write(unboundedOutput,true);
+        std::ifstream unboundedStateFile(unboundedOutput/"dump_state.json",std::ios::binary);
+        const std::string unboundedState((std::istreambuf_iterator<char>(unboundedStateFile)),{});
+        if(unboundedState.find("\"unbounded_capture\": true")==unboundedState.npos||
+           unboundedState.find("\"capture_timeout_seconds\": null")==unboundedState.npos)return 49;
+        ebon::Reflection cancelled(*this,unboundedConfig,mod);
+        cancelled.setCancellationCheck([](){return true;});
+        bool cancellationObserved=false;
+        try{cancelled.discover();}catch(const ebon::CaptureCancelled&){cancellationObserved=true;}
+        if(!cancellationObserved)return 50;
         std::ifstream f(output/"types.jsonl",std::ios::binary);std::string text((std::istreambuf_iterator<char>(f)),{});
         if(text.find("\"name\":\"Health\"")==std::string::npos||text.find("\"type\":\"IntProperty\"")==std::string::npos||text.find("\"name\":\"Visible\"")==std::string::npos||text.find("\"size\":4")==std::string::npos)return 2;
         // MinAlignment occupies the low 16 bits; the upper word belongs to
@@ -51,7 +69,17 @@ public:
         if(!classSpan.collect())return 45;
         const auto spanActor=std::find_if(classSpan.types.begin(),classSpan.types.end(),[](const auto& t){return t.name=="Actor";});
         if(spanActor==classSpan.types.end()||spanActor->alignment!=8u||spanActor->size!=14)return 46;
-        put(objActor+16,objStruct);put(objActor+88,std::int32_t(16));
+        // Unaligned ScriptStruct PropertiesSize (25) with MinAlignment (8) pads ElementSize to 32.
+        put(objActor+16,objStruct);put(objActor+88,std::int32_t(25));put(objActor+92,std::uint32_t(0x10008));
+        put(field+120,objActor);
+        ebon::Reflection paddedStruct(*this,c,mod);
+        if(!paddedStruct.collect())return 51;
+        const auto paddedActor=std::find_if(paddedStruct.types.begin(),paddedStruct.types.end(),[](const auto& t){return t.name=="Actor";});
+        if(paddedActor==paddedStruct.types.end()||paddedActor->alignment!=8u||paddedActor->size!=25)return 52;
+        std::string paddedTarget;std::optional<unsigned> paddedMask;
+        paddedStruct.propertyDetail(field,"StructProperty",32,paddedTarget,paddedMask,0);
+        if(paddedTarget!="Actor")return 53;
+        put(objActor+88,std::int32_t(16));
         put(objActor+92,std::uint32_t(0));
         put(objStruct+24,ids["UserDefinedStruct"]);put(field+120,objActor);
         ebon::Reflection userDefined(*this,c,mod);
@@ -176,6 +204,16 @@ public:
             std::cerr<<"extended scan roots="<<extendedScan.roots<<" nodes="<<extendedScan.nodes<<" expected="<<graphNodes<<" exhausted="<<extendedScan.budgetExhausted<<" blocks="<<extendedScan.blocks.size()<<"\n";
             return 30;
         }
+        ebon::NetworkScanProgress progress;
+        const std::function<void()> cancelNetwork=[&](){if(progress.nodes==3)throw ebon::CaptureCancelled();};
+        const ebon::NetworkRuntimeDecoder interruptibleRuntime(*this,runtimeClasses,runtimeFields,cancelNetwork);
+        bool networkCancelled=false;
+        try{
+            interruptibleRuntime.scan(graphRoots,mod,0,{objActor,objClass},graphSizes,{},
+                [&](const ebon::NetworkScanProgress& scan){progress=scan;});
+        }catch(const ebon::CaptureCancelled&){networkCancelled=true;}
+        if(!networkCancelled||progress.roots!=graphNodes||progress.nodes!=3||progress.pendingNodes!=graphNodes-3||
+           progress.traversalBytes!=1536||progress.evidenceBytes!=1536)return 51;
         class ZeroMemory final:public ebon::MemoryReader {
         public:
             bool copy(std::uint64_t,void* p,std::size_t n)const override{std::memset(p,0,n);return true;}
@@ -221,17 +259,42 @@ public:
         put(array+36,std::int32_t(30));put(0x65000+64,objExample);
         put(0x65100+16,objFunction);put(0x65100+32,objExample);
         put(0x65200+88,std::int32_t(1)); // Correct fields cannot fit this owner.
+        executableCalls=0;
         ebon::SnapshotReader livePages(*this);ebon::Reflection live(livePages,liveConfig,mod);
         live.onProgress=[&](const char* phase,std::uint64_t done,std::uint64_t){
             if(std::string(phase)=="types"&&!done)put(objExample+8,std::uint32_t(0x8000));
         };
         if(!live.collect()||live.excludedTypes.size()!=4||!live.errors.empty()||!live.propertyCount)return 37;
+        if(executableCalls>2)return 54;
         for(const auto& type:live.types)if(type.address==objExample||type.address==0x65000||type.address==0x65100||type.address==0x65200)return 38;
         live.write(output/"live_mutation",true);
         auto excessiveConfig=liveConfig;excessiveConfig.values["sdk_max_invalid_type_percent"]="0";
         ebon::Reflection excessive(*this,excessiveConfig,mod);
         if(excessive.collect()||excessive.errors.empty())return 39;
         put(objExample+8,std::uint32_t(0));put(array+36,std::int32_t(6));
+        // FNamePool cursor growth mid-objects-pass must still decode appended names.
+        const std::string liveName="LiveSpawned";
+        const std::uint32_t liveNameId=cursor/2;
+        const std::uint32_t grownCursor=cursor+(std::uint32_t)((2+liveName.size()+1)&~1u);
+        for(int i=6;i<260;++i)put(items+(std::uint64_t)i*24,std::uint64_t(0));
+        const auto spawnedObj=0x65000ull;
+        put(items+259*24,spawnedObj);put(spawnedObj,std::uint64_t(0x10800));
+        put(spawnedObj+12,std::int32_t(259));put(spawnedObj+16,objClass);put(spawnedObj+24,liveNameId);
+        put(spawnedObj+28,std::uint32_t(0));put(spawnedObj+32,std::uint64_t(0));
+        put(spawnedObj+80,field);put(spawnedObj+88,std::int32_t(16));
+        put(array+36,std::int32_t(260));
+        ebon::SnapshotReader grownPages(*this);ebon::Reflection grown(grownPages,liveConfig,mod);
+        grown.onProgress=[&](const char* phase,std::uint64_t done,std::uint64_t){
+            if(std::string(phase)=="objects"&&done>=256){
+                put(block+cursor,(std::uint16_t)(liveName.size()<<6));
+                putBytes(block+cursor+2,liveName.data(),liveName.size());
+                put(pool+12,grownCursor);
+            }
+        };
+        if(!grown.collect()||grown.invalidObjects!=0)return 55;
+        if(std::find_if(grown.objects.begin(),grown.objects.end(),[&](const auto& o){return o.name==liveName;})==grown.objects.end())return 56;
+        for(int i=6;i<260;++i)put(items+(std::uint64_t)i*24,std::uint64_t(0));
+        put(pool+12,cursor);put(array+36,std::int32_t(6));
         put(field+120,objClass);
         std::string pointerTarget;std::optional<unsigned> pointerMask;
         const auto pointerDetail=r.propertyDetail(field,"ObjectProperty",8,pointerTarget,pointerMask,0);

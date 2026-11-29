@@ -201,4 +201,70 @@ int main(){
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 
+    @unittest.skipUnless(os.name=='nt','MSVC Windows verification')
+    def test_aligned_padded_structs_and_field_paths_compile_and_preserve_offsets(self):
+        with tempfile.TemporaryDirectory(prefix='ebon-cpp-padded-') as temporary:
+            root=Path(temporary);source=cpp_fixture(root);output=root/'sdk'
+            rows=[json.loads(line) for line in (source/'types.jsonl').read_text().splitlines()]
+            mutables='/Script/Test.Mutables'
+            rows.append(dict(kind='struct',path=mutables,name='Mutables',size=25,super=None,alignment=8,
+                fields=[dict(kind='property',name='Head',type='Int64Property',offset=0,element_size=8,array_dim=1,size=8,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='Int64Property',size=8)),
+                        dict(kind='property',name='TailByte',type='ByteProperty',offset=24,element_size=1,array_dim=1,size=1,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='ByteProperty',size=1))],
+                enum_values=[]))
+            rows[2]['size']=104
+            rows[2]['fields'].extend([
+                dict(kind='property',name='Mutables',type='StructProperty',offset=64,element_size=32,array_dim=1,size=32,flags='0x0',target=mutables,bool_mask=None,role='member',detail=dict(type='StructProperty',size=32,target=mutables)),
+                dict(kind='property',name='Stage',type='IntProperty',offset=96,element_size=4,array_dim=1,size=4,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='IntProperty',size=4)),
+            ])
+            rows[3]['size']=112
+            rows[3]['fields']=[
+                dict(kind='property',name='TailValue',type='IntProperty',offset=100,element_size=4,array_dim=1,size=4,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='IntProperty',size=4)),
+                dict(kind='property',name='Count',type='IntProperty',offset=104,element_size=4,array_dim=1,size=4,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='IntProperty',size=4)),
+            ]
+            rows[7]['fields'].extend([
+                dict(kind='property',name='MutablesList',type='ArrayProperty',offset=16,element_size=16,array_dim=1,size=16,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='ArrayProperty',size=16,inner=dict(type='StructProperty',size=32,target=mutables))),
+                dict(kind='property',name='PropRef',type='FieldPathProperty',offset=32,element_size=32,array_dim=1,size=32,flags='0x0',target=None,bool_mask=None,role='member',detail=dict(type='FieldPathProperty',size=32)),
+            ])
+            rows[7]['size']=64
+            (source/'types.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
+            state=json.loads((source/'dump_state.json').read_text())
+            state['types']=len(rows)
+            (source/'dump_state.json').write_text(json.dumps(state))
+            manifest=generate_cpp_sdk(source,output)
+            self.assertEqual(manifest['unresolved_fields'],0)
+            types_text=(output/'Types.hpp').read_text()
+            self.assertIn('TPaddedStruct<FMutables, 32> Mutables;',types_text)
+            self.assertIn('TArray<TPaddedStruct<FMutables, 32>> MutablesList;',types_text)
+            self.assertIn('TFieldPath<32> PropRef;',types_text)
+            (output/'PaddedCheck.cpp').write_text(r'''#include "SDK.hpp"
+#include <cassert>
+using namespace SDK;
+int main() {
+    static_assert(sizeof(FMutables) == 25);
+    static_assert(sizeof(TPaddedStruct<FMutables, 32>) == 32);
+    static_assert(sizeof(TFieldPath<32>) == 32);
+    UActor actor{};
+    actor.Mutables->Head = 99;
+    actor.Mutables->TailByte = 7;
+    actor.Stage = 5;
+    const FMutables& view = actor.Mutables;
+    assert(view.Head == 99 && view.TailByte == 7 && actor.Stage == 5);
+    return 0;
+}
+''',encoding='utf-8')
+            setup=Path(os.environ['EBON_VCVARS']) if os.environ.get('EBON_VCVARS') else None
+            if setup is None:
+                vswhere=Path(os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)'))/'Microsoft Visual Studio/Installer/vswhere.exe'
+                if vswhere.is_file():
+                    found=subprocess.run([str(vswhere),'-latest','-prerelease','-products','*','-requires',
+                                          'Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-find',
+                                          r'VC\Auxiliary\Build\vcvars64.bat'],capture_output=True,text=True,check=True,timeout=30)
+                    setup=next((Path(l) for l in found.stdout.splitlines() if l.strip() and Path(l).is_file()),None)
+            script=root/'verify_padded.bat'
+            toolchain=f'call "{setup}" >nul\nif errorlevel 1 exit /b 1\n' if setup else ''
+            script.write_text(f'@echo off\n{toolchain}cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX PaddedCheck.cpp Runtime.cpp /Fe:PaddedCheck.exe\nif errorlevel 1 exit /b 1\nPaddedCheck.exe\n',encoding='utf-8')
+            res=subprocess.run(['cmd','/c',str(script)],cwd=output,capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=60)
+            self.assertEqual(res.returncode,0,res.stdout+res.stderr)
+
+
 if __name__=='__main__':unittest.main()

@@ -6,6 +6,17 @@ from pathlib import Path
 from .sdk_codegen import CodegenError
 
 
+def _struct_matches_element_size(reflected_size: int | None, alignment: int | None, element_size: int) -> bool:
+    """Match UStruct::PropertiesSize against alignment-padded FStructProperty::ElementSize."""
+    if reflected_size is None or reflected_size < 0:
+        return False
+    if reflected_size == element_size or (reflected_size == 0 and element_size == 1):
+        return True
+    if reflected_size > 0 and alignment in (1, 2, 4, 8, 16, 32, 64):
+        return ((reflected_size + alignment - 1) & ~(alignment - 1)) == element_size
+    return False
+
+
 def replay_alignments(source, state, owners):
     source=Path(source)
     path=source/'reflection_evidence.json'
@@ -43,7 +54,7 @@ def replay_alignments(source, state, owners):
         size=int.from_bytes(raw[size_offset:size_offset+4],'little',signed=True)
         alignment=int.from_bytes(raw[offset:offset+width],'little')
         if size!=owner['size']:raise CodegenError('Reflection header size differs from parsed type: '+owner['path'])
-        if alignment not in (1,2,4,8,16,32,64) or (owner['kind']=='struct' and size and size%alignment):continue
+        if alignment not in (1,2,4,8,16,32,64):continue
         if owner.get('alignment') not in (None,alignment):raise CodegenError('Reflection header alignment differs from parsed type: '+owner['path'])
         previous=result.get(owner['path'])
         if previous and previous['alignment']!=alignment:raise CodegenError('Conflicting alignment evidence')
@@ -65,14 +76,32 @@ def replay_property_targets(source,state,owners):
     offsets={k:layout.get(k,default) for k,default in [('offset',76),('element_size',60),('array_dim',56),('flags',64)]}
     if any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=4096 for v in offsets.values()):
         raise CodegenError('Invalid property evidence layout')
-    types={o['path']:o for o in owners}
-    addresses={o.get('address'):o for o in owners if o.get('address')}
-    fields={(o['path'],f['name']):f for o in owners for f in o['fields']}
+    types_by_path = {owner['path']: owner for owner in owners}
+    addresses = {owner['address']: owner for owner in owners if owner.get('address')}
+    fields = {}
+    ambiguous_fields = set()
+    for owner in owners:
+        for field in owner['fields']:
+            identity = (owner['path'], field['name'], field.get('address'))
+            if identity in fields:
+                ambiguous_fields.add(identity)
+            fields[identity] = field
     changes=[]
     for row in evidence.get('properties',[]):
-        field=fields.get((row.get('owner'),row.get('name')))
-        if field is None:continue
-        if row.get('address')!=field.get('address'):raise CodegenError('Property evidence identity mismatch')
+        identity = (row.get('owner'), row.get('name'), row.get('address'))
+        owner_path, name, address = identity
+        if identity in ambiguous_fields:
+            raise CodegenError(f'Duplicate reflected property identity: {owner_path}.{name} at {address!r}')
+        field = fields.get(identity)
+        if field is None:
+            owner = types_by_path.get(owner_path)
+            expected = [f.get('address') for f in owner['fields'] if f['name'] == name] if owner else []
+            if expected:
+                raise CodegenError(
+                    f'Property evidence identity mismatch: {owner_path}.{name} '
+                    f'expected one of {expected!r}, got {address!r}'
+                )
+            continue
         try:raw=bytes.fromhex(row['bytes'])
         except (KeyError,TypeError,ValueError) as error:raise CodegenError('Invalid property bytes') from error
         def integer(offset,width):
@@ -87,7 +116,7 @@ def replay_property_targets(source,state,owners):
         target=addresses.get(hex(integer(slot,8)))
         expected='struct' if kind=='StructProperty' else 'enum' if kind in {'EnumProperty','ByteProperty'} else 'class'
         if target is None or target['kind']!=expected:continue
-        if expected=='struct' and target['size']!=field['element_size']:continue
+        if expected=='struct' and not _struct_matches_element_size(target.get('size'), target.get('alignment'), field['element_size']):continue
         old=field.get('target');new=target['path']
         field['target']=new
         if not isinstance(field.get('detail'),dict):field['detail']={}

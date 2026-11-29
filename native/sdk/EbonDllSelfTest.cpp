@@ -48,6 +48,8 @@ int wmain(int argc,wchar_t** argv) {
     if(argc!=4)return 2;
     const bool missing=std::wstring(argv[1])==L"missing";
     const bool delayed=std::wstring(argv[1])==L"delayed";
+    const bool hashMismatch=std::wstring(argv[1])==L"hash_mismatch";
+    const bool hashBound=std::wstring(argv[1])==L"hash_bound";
     const bool aes=std::wstring(argv[1])==L"aes";
     const bool aesError=std::wstring(argv[1])==L"aes_error";
     const bool aesIoStore=std::wstring(argv[1])==L"aes_hotkey_iostore";
@@ -55,7 +57,10 @@ int wmain(int argc,wchar_t** argv) {
     const bool aesHotkey=std::wstring(argv[1])==L"aes_hotkey" || aesVerified;
     const bool resources=std::wstring(argv[1])==L"resources";
     const bool sdkRetry=std::wstring(argv[1])==L"sdk_hotkey_retry";
-    const bool sdkHotkey=std::wstring(argv[1])==L"sdk_hotkey"||sdkRetry;
+    const bool sdkLiveCancel=std::wstring(argv[1])==L"sdk_live_cancel";
+    const bool sdkLiveComplete=std::wstring(argv[1])==L"sdk_live_complete";
+    const bool sdkLiveRepeatCancel=std::wstring(argv[1])==L"sdk_live_repeat_cancel";
+    const bool sdkHotkey=std::wstring(argv[1])==L"sdk_hotkey"||sdkRetry||sdkLiveCancel||sdkLiveComplete||sdkLiveRepeatCancel;
     const auto dll=std::filesystem::absolute(argv[2]);
     const auto output=std::filesystem::absolute(argv[3]);
     const auto profile=dll.parent_path()/"fixture.ini";
@@ -66,6 +71,7 @@ int wmain(int argc,wchar_t** argv) {
     if(!missing)makeFixture(storage);
     if(delayed)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
     if(sdkRetry)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
+    if(sdkLiveCancel)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
     wchar_t self[32768]{};
     GetModuleFileNameW(nullptr,self,32768);
     const auto module=std::filesystem::path(self).filename().u8string();
@@ -78,6 +84,10 @@ int wmain(int argc,wchar_t** argv) {
                "\naes_hotkey="+(aesHotkey?"1":"0")+
                "\naes_timeout_seconds=5\naes_retry_ms=25\naes_pak="+
                pak.u8string()+"\nmodule="+module+"\nclient_root="+(dll.parent_path()/"client").u8string()+"\n");
+    if(hashMismatch||hashBound){
+        std::ofstream binding(profile,std::ios::binary|std::ios::app);
+        binding<<"exe_sha256="<<(hashMismatch?std::string(64,'0'):ebon::sha256File(self))<<"\n";
+    }
     ebon::save(dll.parent_path()/"EbonDumper.ini",
                "auto_dump=1\nconsole=0\nsettle_seconds=0\nmax_wait_seconds=2\ncapture_delay_seconds="+std::string(sdkHotkey?"1":"0")+"\nprofile="+profile.u8string()+
                "\noutput="+output.u8string()+"\nlog="+log.u8string()+"\n");
@@ -93,6 +103,8 @@ int wmain(int argc,wchar_t** argv) {
     ULONGLONG sdkArmedAt=0;
     bool duplicateSdkRequest=false;
     bool sdkRetried=false;
+    bool sdkLiveStartQueued=false,sdkLiveStopQueued=false;
+    ULONGLONG sdkLiveStartedAt=0;
     std::string firstSdkTypes;
     while(GetTickCount64()-start<10000){
         // The request file is the terminal-free equivalent of the F9 press.
@@ -107,10 +119,80 @@ int wmain(int argc,wchar_t** argv) {
         std::ifstream input(output/"dump_state.json",std::ios::binary);
         const std::string state((std::istreambuf_iterator<char>(input)),{});
         input.close();
+        if(sdkLiveCancel||sdkLiveComplete){
+            if(!sdkLiveStartQueued&&state.find("\"phase\":\"sdk_hotkey\"")!=state.npos){
+                ebon::save(output/"sdk_live_toggle_1.request","");sdkLiveStartQueued=true;
+            }
+            std::ifstream liveStateFile(output/"sdk_live_state.json",std::ios::binary);
+            const std::string liveState((std::istreambuf_iterator<char>(liveStateFile)),{});
+            liveStateFile.close();
+            if(sdkLiveComplete&&liveState.find("\"status\":\"complete\"")!=liveState.npos){
+                std::ifstream listenerFile(output/"sdk_hotkey_state.json",std::ios::binary);
+                const std::string listener((std::istreambuf_iterator<char>(listenerFile)),{});
+                listenerFile.close();
+                const bool ok=sdkLiveStartQueued&&liveState.find("\"runs\":1")!=liveState.npos&&
+                    listener.find("\"status\":\"armed\"")!=listener.npos&&
+                    listener.find("\"last_success\":true")!=listener.npos&&
+                    state.find("\"success\":true")!=state.npos&&
+                    state.find("\"unbounded_capture\": true")!=state.npos;
+                std::cout<<"F6 unlimited SDK capture completion: "<<(ok?"passed":"failed")<<" elapsed_ms="<<GetTickCount64()-start<<"\n";
+                return ok?0:21;
+            }
+            if(sdkLiveComplete){Sleep(10);continue;}
+            if(liveState.find("\"status\":\"running\"")!=liveState.npos&&!sdkLiveStartedAt)
+                sdkLiveStartedAt=GetTickCount64();
+            if(sdkLiveStartedAt&&!sdkLiveStopQueued&&GetTickCount64()-sdkLiveStartedAt>=2500){
+                ebon::save(output/"sdk_live_toggle_2.request","");sdkLiveStopQueued=true;
+            }
+            if(liveState.find("\"status\":\"stopped\"")!=liveState.npos){
+                std::ifstream listenerFile(output/"sdk_hotkey_state.json",std::ios::binary);
+                const std::string listener((std::istreambuf_iterator<char>(listenerFile)),{});
+                const bool ok=sdkLiveStartQueued&&sdkLiveStopQueued&&
+                    liveState.find("\"runs\":1")!=liveState.npos&&
+                    listener.find("\"status\":\"armed\"")!=listener.npos&&
+                    state.find("\"success\":true")==state.npos;
+                std::cout<<"F6 unlimited SDK capture cancellation: "<<(ok?"passed":"failed")<<" elapsed_ms="<<GetTickCount64()-start<<"\n";
+                return ok?0:20;
+            }
+            Sleep(10);continue;
+        }
         if(sdkHotkey){
             std::ifstream listenerFile(output/"sdk_hotkey_state.json",std::ios::binary);
             const std::string listener((std::istreambuf_iterator<char>(listenerFile)),{});
             listenerFile.close();
+            if(sdkLiveRepeatCancel){
+                if(sdkRequests==1&&!sdkLiveStartQueued&&state.find("\"success\":true")!=state.npos&&
+                   listener.find("\"last_success\":true")!=listener.npos){
+                    put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
+                    ebon::save(output/"sdk_live_toggle_1.request","");sdkLiveStartQueued=true;
+                }
+                if(sdkLiveStartQueued){
+                    std::ifstream liveStateFile(output/"sdk_live_state.json",std::ios::binary);
+                    const std::string liveState((std::istreambuf_iterator<char>(liveStateFile)),{});
+                    liveStateFile.close();
+                    if(liveState.find("\"status\":\"running\"")!=liveState.npos&&!sdkLiveStartedAt)
+                        sdkLiveStartedAt=GetTickCount64();
+                    if(sdkLiveStartedAt&&!sdkLiveStopQueued&&GetTickCount64()-sdkLiveStartedAt>=2500){
+                        ebon::save(output/"sdk_live_toggle_2.request","");sdkLiveStopQueued=true;
+                    }
+                    if(liveState.find("\"status\":\"stopped\"")!=liveState.npos){
+                        std::ifstream snapshotStateFile(output/"sdk_snapshot_1"/"dump_state.json",std::ios::binary);
+                        const std::string snapshotState((std::istreambuf_iterator<char>(snapshotStateFile)),{});
+                        snapshotStateFile.close();
+                        std::ifstream latestListenerFile(output/"sdk_hotkey_state.json",std::ios::binary);
+                        const std::string latestListener((std::istreambuf_iterator<char>(latestListenerFile)),{});
+                        latestListenerFile.close();
+                        const bool ok=sdkLiveStopQueued&&liveState.find("\"runs\":1")!=liveState.npos&&
+                            snapshotState.find("\"status\":\"cancelled\"")!=snapshotState.npos&&
+                            latestListener.find("\"status\":\"armed\"")!=latestListener.npos&&
+                            latestListener.find("\"runs\":2")!=latestListener.npos&&
+                            latestListener.find("\"last_success\":false")!=latestListener.npos;
+                        std::cout<<"F6 repeat SDK cancellation: "<<(ok?"passed":"failed")<<" elapsed_ms="<<GetTickCount64()-start<<"\n";
+                        return ok?0:22;
+                    }
+                    Sleep(10);continue;
+                }
+            }
             if(sdkRetry&&!sdkRetried&&std::filesystem::exists(output/"dump_state.failed_1.json")&&
                listener.find("\"status\":\"armed\"")!=listener.npos&&state.find("\"phase\":\"sdk_hotkey\"")!=state.npos){
                 put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,reinterpret_cast<std::uint64_t>(storage.data())+0x31000);
@@ -152,6 +234,15 @@ int wmain(int argc,wchar_t** argv) {
         std::ifstream logs(log,std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(logs)),{});
         logs.close();
+        if(hashMismatch&&state.find("\"status\":\"failed\"")!=state.npos&&
+           text.find("module SHA-256 mismatch")!=text.npos){
+            const bool ok=std::filesystem::exists(output/"module_validation.json")&&
+                !std::filesystem::exists(output/"objects.jsonl")&&
+                !std::filesystem::exists(output/"sdk_hotkey_state.json")&&
+                !std::filesystem::exists(output/"aes");
+            std::cout<<"DLL module hash mismatch diagnostics: "<<(ok?"passed":"failed")<<"\n";
+            return ok?0:22;
+        }
         if(delayed&&text.find("metadata is not ready")!=text.npos)
             put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,reinterpret_cast<std::uint64_t>(storage.data())+0x31000);
         if(resources){
@@ -171,7 +262,7 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"DLL missing-layout/timeout: "<<(ok?"passed":"failed")<<" elapsed_ms="<<GetTickCount64()-start<<"\n";
             return ok?0:4;
         }
-        if(!missing&&state.find("\"success\":true")!=state.npos&&text.find("dump finished:")!=text.npos){
+        if(!missing&&state.find("\"success\":true")!=state.npos&&text.find("reflection written:")!=text.npos){
             if(aes||aesError||aesHotkey){
                 std::ifstream aesFile(output/"aes"/"aes_state.json",std::ios::binary);
                 const std::string aesState((std::istreambuf_iterator<char>(aesFile)),{});

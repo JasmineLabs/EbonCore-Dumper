@@ -8,6 +8,22 @@
 #include <memory>
 #include <chrono>
 
+static void validateModuleProfile(const ebon::Config& config,const ebon::Module& module,
+                                  const std::string& digest,const std::filesystem::path& profile,
+                                  const std::filesystem::path& output) {
+    auto expected=config.text("exe_sha256");
+    std::transform(expected.begin(),expected.end(),expected.begin(),[](unsigned char c){return (char)std::tolower(c);});
+    const bool matched=expected.empty()||expected==digest;
+    std::filesystem::create_directories(output);
+    ebon::save(output/"module_validation.json",
+        "{\"format\":\"EbonModuleValidation-v1\",\"status\":"+ebon::quote(!matched?"profile_mismatch":expected.empty()?"unbound":"matched")+
+        ",\"profile\":"+ebon::quote(profile.u8string())+",\"module_path\":"+ebon::quote(ebon::utf8(module.path))+
+        ",\"expected_sha256\":"+ebon::quote(expected)+",\"actual_sha256\":"+ebon::quote(digest)+
+        ",\"layout_verified\":false,\"function_bindings_verified\":false}\n");
+    if(!matched)throw std::runtime_error("module SHA-256 mismatch; profile does not match the running build; expected="+
+        expected+" actual="+digest+"; see module_validation.json; prepare-profile-update clears old RVAs before rediscovery");
+}
+
 static int dump(DWORD pid,const std::filesystem::path& profile,const std::filesystem::path& output) {
     try {
         ebon::Config config;
@@ -20,10 +36,7 @@ static int dump(DWORD pid,const std::filesystem::path& profile,const std::filesy
         }
         auto module=ebon::findModule(pid,ebon::wide(config.text("module","HTGame.exe")));
         auto digest=ebon::sha256File(module.path);
-        auto expected=config.text("exe_sha256");
-        std::transform(expected.begin(),expected.end(),expected.begin(),[](unsigned char c){return (char)std::tolower(c);});
-        if(!expected.empty()&&expected!=digest)
-            throw std::runtime_error("module SHA-256 mismatch; profile does not match the running build");
+        validateModuleProfile(config,module,digest,profile,output);
         ebon::SnapshotReader snapshot(*reader);
         ebon::Reflection reflection(snapshot,config,module);
         reflection.moduleSha256=digest;
@@ -86,45 +99,95 @@ static void validateOutput(const std::filesystem::path& profile,const std::files
 #pragma comment(lib, "user32.lib")
 static HMODULE selfModule=nullptr;
 static ebon::rpc_samples::Capture rpcSampleCapture;
+static std::filesystem::path sdkLiveTogglePath(const std::filesystem::path& directory,std::uint64_t serial){
+    return directory/("sdk_live_toggle_"+std::to_string(serial)+".request");
+}
+static bool hasSdkLiveToggle(const std::filesystem::path& directory,std::uint64_t serial){
+    return GetFileAttributesW(sdkLiveTogglePath(directory,serial+1).c_str())!=INVALID_FILE_ATTRIBUTES;
+}
+static bool consumeSdkLiveToggle(const std::filesystem::path& directory,std::uint64_t& serial){
+    const auto request=sdkLiveTogglePath(directory,serial+1);
+    if(GetFileAttributesW(request.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+    if(!DeleteFileW(request.c_str()))throw std::runtime_error("cannot consume the F6 SDK toggle request");
+    ++serial;
+    return true;
+}
+static void publishSdkLive(const std::filesystem::path& output,const char* status,
+                           const std::filesystem::path& latest,unsigned runs,bool success,DWORD viewerPid){
+    ebon_hunter::atomicSave(output/"sdk_live_state.json",
+        "{\"format\":\"EbonSdkLive-v1\",\"status\":"+ebon::quote(status)+",\"key\":\"F6\",\"terminal_pid\":"+
+        std::to_string(viewerPid)+",\"runs\":"+std::to_string(runs)+",\"last_output\":"+
+        ebon::quote(latest.u8string())+",\"last_success\":"+(success?"true":"false")+"}\n");
+}
+
+static void logNetworkScanProgress(const char* prefix,const ebon::NetworkScanProgress& progress){
+    ebon::console::logf("info","%snetwork_runtime: roots=%zu nodes=%zu pending=%zu traversal_bytes=%zu evidence_bytes=%zu",
+        prefix,progress.roots,progress.nodes,progress.pendingNodes,progress.traversalBytes,progress.evidenceBytes);
+}
 
 static bool captureSdk(const ebon::Config& config,const ebon::Module& module,
                        const std::string& digest,const std::filesystem::path& output,
-                       std::int64_t maxWaitSec) {
+                       std::int64_t maxWaitSec,bool unbounded=false,
+                       std::function<bool()> cancellationCheck={},bool* cancelled=nullptr) {
     std::filesystem::create_directories(output);
     ebon::InProcessReader memory;
     ebon::SnapshotReader snapshot(memory);
     auto sdkConfig=config;sdkConfig.values["sdk_live_capture"]="1";
+    if(unbounded){
+        sdkConfig.values["sdk_unbounded_capture"]="1";
+        sdkConfig.values["max_objects"]=std::to_string(std::numeric_limits<std::int32_t>::max());
+        sdkConfig.values["max_fields_per_type"]=std::to_string(std::numeric_limits<std::int64_t>::max());
+        sdkConfig.values["auto_scan_max_mb"]=std::to_string(std::numeric_limits<std::int64_t>::max()/(1024*1024));
+    }
     ebon::Reflection current(snapshot,sdkConfig,module);
     current.moduleSha256=digest;
-    const auto deadline=GetTickCount64()+(ULONGLONG)maxWaitSec*1000;
+    const auto deadline=unbounded?0:GetTickCount64()+(ULONGLONG)maxWaitSec*1000;
     current.setDeadline(deadline);
+    current.setCancellationCheck(std::move(cancellationCheck));
     ULONGLONG lastProgress=0;
+    std::string lastPhase;
+    const char* prefix=unbounded?"F6 ":"F5 ";
     current.onProgress=[&](const char* phase,std::uint64_t done,std::uint64_t total){
         const auto now=GetTickCount64();
-        if(now-lastProgress<1000)return;
+        if(lastPhase==phase&&now-lastProgress<1000)return;
+        lastPhase=phase;
         lastProgress=now;
-        ebon::console::logf("info","F5 SDK %s: %llu/%llu",phase,(unsigned long long)done,(unsigned long long)total);
+        if(lastPhase=="network_runtime"&&current.networkScanProgress)
+            logNetworkScanProgress(prefix,*current.networkScanProgress);
+        else ebon::console::logf("info","%sSDK %s: %llu/%llu",prefix,phase,(unsigned long long)done,(unsigned long long)total);
         current.writeState(output,false,"collecting");
     };
     try {
-        while(GetTickCount64()<deadline){
+        for(;;){
+            current.checkDeadline();
             snapshot.reset();
             if(current.discover()&&current.collect()){
+                current.report("writing",current.objects.size(),current.objects.size());
                 current.write(output,true);
+                current.checkDeadline();
                 ebon::saveNetworkVersion(output,ebon::observeNetworkVersion(memory,config,module,digest));
-                ebon::console::logf("success","F5 SDK dump finished: objects=%zu types=%zu properties=%zu output=%s",
+                ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
+                    prefix,
                     current.objects.size(),current.types.size(),current.propertyCount,output.u8string().c_str());
                 return true;
             }
             current.writeState(output,false,"waiting");
             const auto now=GetTickCount64();
-            if(now>=deadline)break;
-            Sleep((DWORD)std::min<ULONGLONG>(1000,deadline-now));
+            if(!unbounded&&now>=deadline)break;
+            current.checkDeadline();
+            Sleep(unbounded?50:(DWORD)std::min<ULONGLONG>(1000,deadline-now));
         }
         current.errors.push_back("timed out waiting for validated engine reflection");
+    } catch(const ebon::CaptureCancelled& e){
+        if(cancelled)*cancelled=true;
+        current.errors.push_back(e.what());
+        current.writeState(output,false,"cancelled");
+        ebon::console::logf("info","F6 SDK capture stopped by the next F6 press; diagnostics=%s",
+            (output/"dump_state.json").u8string().c_str());
+        return false;
     } catch(const std::exception& e){current.errors.push_back(e.what());}
     current.writeState(output,false,"failed");
-    ebon::console::logf("error","F5 SDK dump failed; diagnostics=%s",(output/"dump_state.json").u8string().c_str());
+    ebon::console::logf("error","%sSDK dump failed; diagnostics=%s",prefix,(output/"dump_state.json").u8string().c_str());
     return false;
 }
 
@@ -585,6 +648,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         ebon::Config config;
         config.load(profilePath);
         const bool sdkHotkey=config.number("sdk_hotkey",1)!=0;
+        const bool sdkLiveHotkey=config.number("sdk_live_hotkey",1)!=0;
         const auto sdkBodyOutput=std::filesystem::path(ebon::wide(config.text("sdk_output",(dllDir.parent_path()/"out"/"sdk"/"CppSDK").u8string())));
         sampleRequested=config.number("game_rpc_sample_capture",0)!=0;
         validateOutput(profilePath, outputPath);
@@ -595,7 +659,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         // owns F5/F9 and queues their request files inside that directory.
         if(ini.number("console",1)!=0){
             if(!ebon::console::startViewer(dllDir / "EbonLogConsole.exe",GetCurrentProcessId(),outputPath,&logViewerPid,
-                                         sdkHotkey?sdkBodyOutput:std::filesystem::path()))
+                                         (sdkHotkey||sdkLiveHotkey)?sdkBodyOutput:std::filesystem::path()))
                 ebon::console::logf("warn","cannot start standalone log console, Win32=%lu; log=%s",GetLastError(),logPath.u8string().c_str());
         }
 
@@ -606,14 +670,9 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         ebon::console::log("info", "validating target module SHA-256");
         const auto mod = ebon::findModule(GetCurrentProcessId(), ebon::wide(config.text("module", "HTGame.exe")));
         const auto digest = ebon::sha256File(mod.path);
-        auto expected = config.text("exe_sha256");
-        std::transform(expected.begin(), expected.end(), expected.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        if (!expected.empty() && expected != digest)
-            throw std::runtime_error("module SHA-256 mismatch; profile does not match the running build");
+        validateModuleProfile(config,mod,digest,profilePath,outputPath);
         ebon::console::logf("success", "module validated: %s sha256=%s", ebon::utf8(mod.name).c_str(), digest.c_str());
         if(sampleRequested)ebon::console::log("info","[F8] status=initializing | 正在等待反射采集和入口校验，就绪后会明确提示。反射/F10 完成不代表 F8 就绪。");
-
         if(config.number("resource_hotkey",1)){
             try{startResourceHotkey(config,mod,digest,outputPath,logViewerPid);}
             catch(const std::exception& e){ebon::console::logf("warn","F10 listener failed: %s",e.what());}
@@ -654,8 +713,10 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         if(sdkHotkey&&(sdkWaitSec<1||sdkWaitSec>3600))throw std::runtime_error("SDK capture timeout must be in 1..3600 seconds");
         const auto sdkRequest=outputPath/"sdk_dump.request";
         unsigned sdkRuns=0,sdkSerial=0;
+        unsigned sdkLiveRuns=0;
+        std::uint64_t sdkLiveToggleSerial=0;
         const auto publishSdk=[&](const char* status,const std::filesystem::path& latest,bool success){
-            if(!sdkHotkey)return;
+            if(!sdkHotkey&&!sdkLiveHotkey)return;
             ebon_hunter::atomicSave(outputPath/"sdk_hotkey_state.json",
                 "{\"format\":\"EbonSdkHotkey-v1\",\"status\":"+ebon::quote(status)+",\"key\":\"F5\",\"terminal_pid\":"+
                 std::to_string(logViewerPid)+",\"terminal_available\":"+(logViewerPid?"true":"false")+
@@ -663,7 +724,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                 ",\"last_success\":"+(success?"true":"false")+"}\n");
         };
         const auto finishSdk=[&](const std::filesystem::path& latest,bool success){
-            if(!sdkHotkey)return;
+            if(!sdkHotkey&&!sdkLiveHotkey)return;
             // Requests made during collection are discarded, including key repeats.
             if(GetFileAttributesW(sdkRequest.c_str())!=INVALID_FILE_ATTRIBUTES){
                 if(!DeleteFileW(sdkRequest.c_str()))throw std::runtime_error("cannot discard a pending SDK request");
@@ -672,27 +733,44 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
             publishSdk("armed",latest,success);
         };
         for(;;){
+        bool sdkLiveCapture=false;
         if(sdkHotkey){
             ebon::save(outputPath/"dump_state.json",
                 "{\"format\":\"EbonReflection-v1\",\"status\":\"waiting\",\"phase\":\"sdk_hotkey\",\"success\":false,\"key\":\"F5\",\"terminal_available\":"+
                 std::string(logViewerPid?"true":"false")+"}\n");
             publishSdk("armed",{},false);
             ebon::console::log(logViewerPid?"success":"warn",logViewerPid?
-                "F5 Dump SDK armed: press F5 inside this capture's dumper terminal to collect reflection metadata.":
-                "F5 Dump SDK armed without a terminal; create sdk_dump.request in the capture directory to start it.");
-            while(GetFileAttributesW(sdkRequest.c_str())==INVALID_FILE_ATTRIBUTES)Sleep(15);
-            if(!DeleteFileW(sdkRequest.c_str()))throw std::runtime_error("cannot consume the SDK request");
-            ++sdkRuns;
-            publishSdk("running",outputPath,false);
-            ebon::console::log("info","F5 SDK dump started from sdk_dump.request");
+                "F5 starts the bounded SDK capture; F6 starts an unlimited capture and the next F6 stops it.":
+                "F5 uses sdk_dump.request; F6 starts or stops unlimited capture with sdk_live_toggle_N.request.");
+            while(GetFileAttributesW(sdkRequest.c_str())==INVALID_FILE_ATTRIBUTES&&
+                  !(sdkLiveHotkey&&hasSdkLiveToggle(outputPath,sdkLiveToggleSerial)))Sleep(15);
+            if(sdkLiveHotkey&&consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial)){
+                sdkLiveCapture=true;
+                ++sdkRuns;++sdkLiveRuns;
+                publishSdk("running",outputPath,false);
+                publishSdkLive(outputPath,"running",outputPath,sdkLiveRuns,false,logViewerPid);
+                ebon::console::log("info","F6 unlimited SDK capture started; the next F6 press cancels it");
+            }else{
+                if(!DeleteFileW(sdkRequest.c_str()))throw std::runtime_error("cannot consume the SDK request");
+                ++sdkRuns;
+                publishSdk("running",outputPath,false);
+                ebon::console::log("info","F5 SDK dump started from sdk_dump.request");
+            }
         }
 
         ebon::InProcessReader memory;
         ebon::SnapshotReader snapshot(memory);
         auto captureConfig=config;
-        if(sdkHotkey)captureConfig.values["sdk_live_capture"]="1";
+        if(sdkHotkey||sdkLiveCapture)captureConfig.values["sdk_live_capture"]="1";
+        if(sdkLiveCapture){
+            captureConfig.values["sdk_unbounded_capture"]="1";
+            captureConfig.values["max_objects"]=std::to_string(std::numeric_limits<std::int32_t>::max());
+            captureConfig.values["max_fields_per_type"]=std::to_string(std::numeric_limits<std::int64_t>::max());
+            captureConfig.values["auto_scan_max_mb"]=std::to_string(std::numeric_limits<std::int64_t>::max()/(1024*1024));
+        }
         ebon::Reflection reflection(snapshot, captureConfig, mod);
         reflection.moduleSha256 = digest;
+        if(sdkLiveCapture)reflection.setCancellationCheck([&](){return consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial);});
         ebon::NetworkVersionObservation lastVersion;
         bool versionPublished=false;
         const auto updateVersion=[&](const std::filesystem::path& where,bool force){
@@ -709,26 +787,25 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         };
         const auto captureDelay=ini.number("capture_delay_seconds",0);
         if(captureDelay<0||captureDelay>300)throw std::runtime_error("capture_delay_seconds must be in 0..300");
-        for(auto remaining=captureDelay;remaining>0;--remaining){
-            if(remaining==captureDelay||remaining%10==0)ebon::console::logf("info","capture delayed for network initialization: %lld seconds remaining",(long long)remaining);
-            reflection.progressPhase="capture_delay";reflection.progressDone=captureDelay-remaining;reflection.progressTotal=captureDelay;
-            reflection.writeState(outputPath,false,"waiting");
-            Sleep(1000);
-        }
-        const auto deadline = GetTickCount64() + (ULONGLONG)sdkWaitSec * 1000;
-        reflection.setDeadline(deadline);
         ULONGLONG lastProgress = 0;
         std::string lastPhase;
+        const char* prefix=sdkLiveCapture?"F6 ":sdkHotkey?"F5 ":"";
         reflection.onProgress = [&](const char* phase, std::uint64_t done, std::uint64_t total) {
             const auto now = GetTickCount64();
             if (phase == lastPhase && now - lastProgress < 1000) return;
             lastPhase = phase;
             lastProgress = now;
             const bool scanning = std::string(phase).find("scan") != std::string::npos;
-            ebon::console::logf("info", "%s: %llu/%llu %s; name pools=%zu object arrays=%zu",
-                                phase, (unsigned long long)done, (unsigned long long)total,
-                                scanning ? "bytes" : "objects", reflection.poolCandidates.size(),
-                                reflection.arrayCandidates.size());
+            if(lastPhase=="network_runtime"&&reflection.networkScanProgress)
+                logNetworkScanProgress(prefix,*reflection.networkScanProgress);
+            else if(scanning)
+                ebon::console::logf("info", "%s%s: %llu/%llu bytes; name pools=%zu object arrays=%zu",
+                                    prefix, phase, (unsigned long long)done, (unsigned long long)total,
+                                    reflection.poolCandidates.size(),
+                                    reflection.arrayCandidates.size());
+            else
+                ebon::console::logf("info", "%s%s: %llu/%llu objects",
+                                    prefix, phase, (unsigned long long)done, (unsigned long long)total);
             reflection.writeState(outputPath, false, scanning ? "discovering" : "collecting");
         };
         const auto logErrors = [&]() {
@@ -738,19 +815,55 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
             if (n > 20) ebon::console::log("warn", "remaining errors are recorded in dump_state.json");
         };
         try {
+            for(auto remaining=captureDelay;remaining>0;--remaining){
+                if(sdkLiveCapture)reflection.checkDeadline();
+                if(remaining==captureDelay||remaining%10==0)ebon::console::logf("info","capture delayed for network initialization: %lld seconds remaining",(long long)remaining);
+                reflection.progressPhase="capture_delay";reflection.progressDone=captureDelay-remaining;reflection.progressTotal=captureDelay;
+                reflection.writeState(outputPath,false,"waiting");
+                Sleep(1000);
+            }
+            const auto deadline = sdkLiveCapture?0:GetTickCount64() + (ULONGLONG)sdkWaitSec * 1000;
+            reflection.setDeadline(deadline);
+            const auto sleepResponsive=[&](ULONGLONG ms){
+                if(!sdkLiveCapture){Sleep((DWORD)ms);return;}
+                const auto until=GetTickCount64()+ms;
+                for(;;){
+                    reflection.checkDeadline();
+                    const auto now=GetTickCount64();
+                    if(now>=until)break;
+                    Sleep((DWORD)std::min<ULONGLONG>(50,until-now));
+                }
+            };
             unsigned attempt = 0;
             std::int32_t lastObjectCount=-1;
-            ULONGLONG stableSince=0;
-            while (GetTickCount64() < deadline) {
-                ebon::console::logf("info", "discovery attempt %u; deadline in %llu seconds", ++attempt,
-                                    (unsigned long long)((deadline - GetTickCount64()) / 1000));
+            ULONGLONG stableSince=0,settleStarted=0,lastAttemptLog=0,lastSettleLog=0;
+            while (sdkLiveCapture||GetTickCount64() < deadline) {
+                if(sdkLiveCapture)reflection.checkDeadline();
+                ++attempt;
+                const auto attemptNow=GetTickCount64();
+                if(attempt==1||attemptNow-lastAttemptLog>=1000){
+                    lastAttemptLog=attemptNow;
+                    if(sdkLiveCapture)ebon::console::logf("info","F6 discovery attempt %u; no time or slot budget",attempt);
+                    else ebon::console::logf("info", "discovery attempt %u; deadline in %llu seconds", attempt,
+                                             (unsigned long long)((deadline - attemptNow) / 1000));
+                }
                 snapshot.reset();
                 if (reflection.discover()) {
                     const auto count=reflection.objectCount();
-                    if(count!=lastObjectCount){lastObjectCount=count;stableSince=GetTickCount64();}
-                    if(GetTickCount64()-stableSince<(ULONGLONG)settleSeconds*1000){
+                    const auto sampleNow=GetTickCount64();
+                    if(!settleStarted)settleStarted=sampleNow;
+                    const std::int32_t driftThreshold=count>=1000?std::max<std::int32_t>(32,count/1000):0;
+                    if(lastObjectCount<0||std::abs(count-lastObjectCount)>driftThreshold){
+                        lastObjectCount=count;stableSince=sampleNow;
+                    }
+                    const bool settled=(sampleNow-stableSince>=(ULONGLONG)settleSeconds*1000)||
+                                       (count>=1000&&sampleNow-settleStarted>=(ULONGLONG)settleSeconds*5000);
+                    if(!settled){
                         reflection.progressPhase="engine_initializing";
-                        ebon::console::logf("info","engine is still registering objects (%d); waiting for a stable sample",count);
+                        if(sampleNow-lastSettleLog>=1000){
+                            lastSettleLog=sampleNow;
+                            ebon::console::logf("info","engine is still registering objects (%d); waiting for a stable sample",count);
+                        }
                     }else{
                         ebon::console::logf("success", "reflection discovered: name_pool=%s object_array=%s; collecting",
                                             ebon::hex(reflection.poolAddress() - mod.base).c_str(),
@@ -774,9 +887,10 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             reflection.report("writing",reflection.objects.size(),reflection.objects.size());
                             reflection.write(outputPath,true);
                             updateVersion(outputPath,true);
-                            ebon::console::logf("success","dump finished: objects=%zu types=%zu properties=%zu success=1 output=%s",
-                                                reflection.objects.size(),reflection.types.size(),reflection.propertyCount,outputPath.u8string().c_str());
+                            ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
+                                                prefix,reflection.objects.size(),reflection.types.size(),reflection.propertyCount,outputPath.u8string().c_str());
                             finishSdk(outputPath,true);
+                            if(sdkLiveCapture)publishSdkLive(outputPath,"complete",outputPath,sdkLiveRuns,true,logViewerPid);
                             const auto watchSeconds=ini.number("network_watch_seconds",0);
                             const bool sampleEnabled=config.number("game_rpc_sample_capture",0)!=0;
                             const bool characterEnabled=config.number("character_load_enabled",0)!=0;
@@ -785,8 +899,9 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             const bool versionWatch=config.number("network_version_collect",1)&&
                                 config.number("network_version_getter_rva",0)>0&&versionWatchSeconds>0;
                             if(watchSeconds<0||watchSeconds>1800)throw std::runtime_error("network_watch_seconds must be in 0..1800");
-                            if(sdkHotkey||sampleEnabled||characterEnabled||watchSeconds>0||versionWatch){
+                            if(sdkHotkey||sdkLiveHotkey||sampleEnabled||watchSeconds>0||versionWatch||characterEnabled){
                                 if(sdkHotkey)ebon::console::log("success","F5 SDK dump ready again; later captures write sdk_snapshot_N without overwriting the first dump.");
+                                if(sdkLiveHotkey)ebon::console::log("success","F6 unlimited SDK capture ready; press F6 again to stop the active capture.");
                                 if(watchSeconds>0)ebon::console::log("info","network recapture watcher ready; create network_capture.request in the capture directory to take a new snapshot");
                                 const auto until=GetTickCount64()+(ULONGLONG)watchSeconds*1000;
                                 const auto versionUntil=GetTickCount64()+(ULONGLONG)versionWatchSeconds*1000;
@@ -800,7 +915,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                 }
                                 const bool sampleHotkey=rpcSampleCapture.installed();
                                 if(sampleEnabled)rpcSampleCapture.reportStatus();
-                                while(sdkHotkey||sampleEnabled||characterEnabled||GetTickCount64()<until||(versionWatch&&GetTickCount64()<versionUntil)){
+                                while(sdkHotkey||sdkLiveHotkey||sampleEnabled||characterEnabled||GetTickCount64()<until||(versionWatch&&GetTickCount64()<versionUntil)){
                                     if(sdkHotkey&&GetFileAttributesW(sdkRequest.c_str())!=INVALID_FILE_ATTRIBUTES){
                                         if(!DeleteFileW(sdkRequest.c_str()))throw std::runtime_error("cannot consume the SDK request");
                                         std::filesystem::path sdkOutput;
@@ -812,6 +927,23 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                         try{sdkOk=captureSdk(config,mod,digest,sdkOutput,sdkWaitSec);}
                                         catch(const std::exception& e){ebon::console::logf("error","F5 SDK dump failed: %s",e.what());}
                                         finishSdk(sdkOutput,sdkOk);
+                                    }
+                                    if(sdkLiveHotkey&&consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial)){
+                                        std::filesystem::path sdkOutput;
+                                        do{sdkOutput=outputPath/("sdk_snapshot_"+std::to_string(++sdkSerial));}
+                                        while(std::filesystem::exists(sdkOutput));
+                                        ++sdkRuns;
+                                        ++sdkLiveRuns;
+                                        publishSdk("running",sdkOutput,false);
+                                        publishSdkLive(outputPath,"running",sdkOutput,sdkLiveRuns,false,logViewerPid);
+                                        ebon::console::log("info","F6 unlimited SDK capture started; the next F6 press cancels it");
+                                        bool sdkOk=false,stopped=false;
+                                        try{sdkOk=captureSdk(config,mod,digest,sdkOutput,sdkWaitSec,true,
+                                            [&](){return consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial);},&stopped);}
+                                        catch(const std::exception& e){ebon::console::logf("error","F6 SDK dump failed: %s",e.what());}
+                                        finishSdk(sdkOutput,sdkOk);
+                                        publishSdkLive(outputPath,stopped?"stopped":(sdkOk?"complete":"failed"),
+                                                       sdkOutput,sdkLiveRuns,sdkOk,logViewerPid);
                                     }
                                     const auto characterRequest=outputPath/"character_capture.request";
                                     if(characterEnabled&&GetFileAttributesW(characterRequest.c_str())!=INVALID_FILE_ATTRIBUTES)
@@ -866,10 +998,26 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                 logErrors();
                 reflection.writeState(outputPath, false, "waiting");
                 const auto now = GetTickCount64();
-                if (now >= deadline) break;
-                Sleep((DWORD)std::min<ULONGLONG>(1000, deadline - now));
+                if (!sdkLiveCapture&&now >= deadline) break;
+                if(sdkLiveCapture)reflection.checkDeadline();
+                sleepResponsive(sdkLiveCapture?250:(DWORD)std::min<ULONGLONG>(1000, deadline - now));
             }
-            reflection.errors.push_back("timed out waiting for validated engine reflection; check layout and candidate diagnostics");
+            if(!sdkLiveCapture)reflection.errors.push_back("timed out waiting for validated engine reflection; check layout and candidate diagnostics");
+        } catch (const ebon::CaptureCancelled& e) {
+            reflection.errors.push_back(e.what());
+            if(sdkLiveCapture){
+                reflection.writeState(outputPath,false,"cancelled");
+                const auto statePath=outputPath/"dump_state.json";
+                auto diagnostic=outputPath/("dump_state.cancelled_"+std::to_string(sdkRuns)+".json");
+                if(!CopyFileW(statePath.c_str(),diagnostic.c_str(),TRUE)){
+                    ebon::console::logf("warn","cannot preserve cancelled F6 capture state; Win32=%lu",GetLastError());
+                    diagnostic=statePath;
+                }
+                finishSdk(outputPath,false);
+                publishSdkLive(outputPath,"stopped",outputPath,sdkLiveRuns,false,logViewerPid);
+                ebon::console::logf("info","F6 SDK capture stopped by the next F6 press; diagnostics=%s",diagnostic.u8string().c_str());
+                continue;
+            }
         } catch (const std::exception& e) {
             reflection.errors.push_back(e.what());
         }
@@ -877,6 +1025,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         if(!reflection.objects.empty())reflection.write(outputPath,false);
         else reflection.writeState(outputPath,false,"failed");
         ebon::console::log("error", "capture failed; diagnostics saved to dump_state.json");
+        if(sdkLiveCapture)publishSdkLive(outputPath,"failed",outputPath,sdkLiveRuns,false,logViewerPid);
         if(sdkHotkey){
             const auto diagnostic=outputPath/("dump_state.failed_"+std::to_string(sdkRuns)+".json");
             CopyFileW((outputPath/"dump_state.json").c_str(),diagnostic.c_str(),TRUE);

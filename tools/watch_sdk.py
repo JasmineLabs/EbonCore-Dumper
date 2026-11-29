@@ -70,7 +70,7 @@ def publish_pending(capture: Path, output: Path, previous_run: int, log) -> int:
             raise CodegenError("SDK listener output does not belong to this capture")
         state["source_capture"] = str(source)
         write_state(capture, state)
-        log("info", f"F5 C++ SDK generation started: {source}")
+        log("info", f"C++ SDK generation started: {source}")
         result = publish_cpp_sdk(source, output)
         state.update(status="complete", success=True, backup_directory=result["backup_directory"],
                      sdk_output=result["sdk_output"],requested_sdk_output=str(output),
@@ -78,11 +78,14 @@ def publish_pending(capture: Path, output: Path, previous_run: int, log) -> int:
                      generated_layouts=result["manifest"]["generated_layouts"],
                      excluded_types=result["manifest"].get("excluded_types", []))
         write_state(capture, state)
-        log("success", f"F5 C++ SDK body ready: {result['sdk_output']} (SDK.hpp, Packages, Runtime.cpp)")
+        if state["publication_status"] == "published":
+            log("success", f"C++ SDK published: {result['sdk_output']}")
+        else:
+            log("warn", f"C++ SDK candidate ready at {result['sdk_output']}. Publication directory is locked ({output}).")
     except Exception as error:
         state.update(status="failed", error=str(error))
         write_state(capture, state)
-        log("error", f"F5 C++ SDK generation failed: {error}; the previous SDK is retained")
+        log("error", f"C++ SDK generation failed: {error}. Previous SDK retained.")
     return run
 
 

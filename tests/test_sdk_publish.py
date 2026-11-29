@@ -25,11 +25,13 @@ class SdkPublishTests(unittest.TestCase):
             self.assertEqual((output/'keep.txt').read_text(),'in use')
             (source/'sdk_hotkey_state.json').write_text(json.dumps(dict(format='EbonSdkHotkey-v1',status='armed',
                 last_success=True,runs=1,last_output=str(source))))
+            logs = []
             with patch.object(Path,'rename',new=rename):
-                publish_pending(source,output,0,lambda *_:None)
+                publish_pending(source,output,0,lambda level, message: logs.append((level, message)))
             state=json.loads((source/'sdk_body_state.json').read_text())
             self.assertNotEqual(Path(state['sdk_output']),output)
             self.assertTrue((Path(state['sdk_output'])/'SDK.hpp').is_file())
+            self.assertIn(("warn", f"C++ SDK candidate ready at {state['sdk_output']}. Publication directory is locked ({output})."), logs)
 
     def test_repeated_publication_keeps_a_backup_and_updates_the_fixed_path(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -79,6 +81,7 @@ class SdkPublishTests(unittest.TestCase):
             self.assertEqual(publish_pending(source, output, 0, log), 1)
             state = json.loads((source / "sdk_body_state.json").read_text())
             self.assertTrue(state["success"])
+            self.assertIn(("success", f"C++ SDK published: {output}"), logs)
             self.assertEqual(publish_pending(source, output, 1, log), 1)
             self.assertEqual(list(root.glob("CppSDK.previous_*")), [])
 

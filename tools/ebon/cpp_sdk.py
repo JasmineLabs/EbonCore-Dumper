@@ -13,7 +13,7 @@ import re
 
 from .sdk_codegen import CodegenError, _cpp_string, _validate_dump, _jsonl
 from .network_codegen import generate_network_files
-from .reflection_evidence import replay_alignments, replay_property_targets
+from .reflection_evidence import _struct_matches_element_size, replay_alignments, replay_property_targets
 
 KEYWORDS = set("alignas alignof and asm auto bitand bitor bool break case catch char char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not nullptr operator or private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor final override".split())
 KEYWORDS.update('NULL TRUE FALSE ERROR IN OUT OPTIONAL min max GetObject GetClassName SendMessage CreateEvent DeleteFile DrawText GetCurrentTime GetMessage MemoryBarrier'.split())
@@ -83,6 +83,15 @@ template<typename E, typename I> struct TEnumStorage {
     TEnumStorage& operator=(E value) { Value=static_cast<I>(value); return *this; }
 };
 template<std::size_t N> struct TText { std::byte Storage[N]; };
+template<std::size_t N=32> struct TFieldPath { std::byte Storage[N]; };
+template<typename T, std::size_t N> struct TPaddedStruct {
+    T Value;
+    std::byte TailPadding[N - sizeof(T)];
+    operator T&() { return Value; }
+    operator const T&() const { return Value; }
+    T* operator->() { return &Value; }
+    const T* operator->() const { return &Value; }
+};
 struct FScriptDelegate { TWeakObjectPtr<void> Object; FName FunctionName; };
 template<std::size_t N> struct TMulticastDelegate { std::byte Storage[N]; };
 static_assert(sizeof(void*)==8, "This SDK requires a 64-bit process");
@@ -137,7 +146,7 @@ class Generator:
                 d = f.get("detail") or {}
                 target = d.get("target") or f.get("target")
                 if target and f["type"] in {"EnumProperty", "ByteProperty"}: usage[target][f["element_size"]] += 1
-        used: set[str] = {'FName','FString','FUtf8String','FScriptDelegate','TArray','TMap','TSet','TOptional','TUnresolved','Runtime'}
+        used: set[str] = {'FName','FString','FUtf8String','FScriptDelegate','TArray','TMap','TSet','TOptional','TFieldPath','TPaddedStruct','TUnresolved','Runtime'}
         reserved=set(used)
         def actor_type(o):
             seen=set()
@@ -183,8 +192,13 @@ class Generator:
         if kind=="StrProperty" and size==16: return "FString",set()
         if kind=="Utf8StrProperty" and size==16: return "FUtf8String",set()
         if kind=="TextProperty": return f"TText<{size}>",set()
-        if kind=="StructProperty" and symbol and target_owner["kind"]=="struct" and target_owner["size"]==size:
-            return symbol,{target}
+        if kind=="FieldPathProperty": return f"TFieldPath<{size}>",set()
+        if kind=="StructProperty" and symbol and target_owner["kind"]=="struct":
+            owner_size=target_owner.get("size")
+            if owner_size==size or (owner_size==0 and size==1):
+                return symbol,{target}
+            if _struct_matches_element_size(owner_size,target_owner.get("alignment"),size):
+                return f"TPaddedStruct<{symbol}, {size}>",{target}
         if kind in {"ObjectProperty","ClassProperty"} and size==8:
             if not symbol: self.issue(owner,field,"object target type was not recovered")
             if kind=='ClassProperty':return f"TSubclassOf<{symbol or 'UObject'}>",set()

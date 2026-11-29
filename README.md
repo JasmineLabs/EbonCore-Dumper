@@ -3,6 +3,7 @@
 Windows x64 / Unreal Engine 5 的反射采集、C++ SDK 生成与资源导出工具链。默认读取已加载对象，另提供用户主动选择的角色定向加载模式。
 
 > 当前版本绑定的样本为《异环》`HTGame.exe`。客户端更新后必须重新验证模块 SHA-256 与布局，不能直接复用旧偏移。本仓库不附带游戏文件、运行 dump、实际密钥或第三方解压 DLL。
+> 2026-11-28 更新已完成新指纹、反射全局入口、ProcessEvent 与 NetworkVersion 代码绑定核验，实机反射采集和 C++ SDK 编译通过。F8 专用采样及主动角色装载入口仍待复核。见 [更新记录](docs/DUMPER_UPDATE_2026-11-28.md) 与 [客户端版本更新](docs/USAGE.md#客户端版本更新)。
 
 ## 能做什么
 
@@ -53,7 +54,7 @@ python tools/ebon_cli.py generate-sdk `
   --dump 'out/reflection/your_capture' --out 'out/sdk/your_sdk'
 ```
 
-默认注入后等待在本次 Dumper 终端内按 **F5** 才开始 Dump SDK。第一次快照保存在采集根目录，后续 F5 保存在 `sdk_snapshot_1`、`sdk_snapshot_2` 等独立目录；采集中重复按键会被忽略。`sdk_hotkey=0` 可恢复自动采集，专用 gameplay/friend/character profile 保持自动初始化。后续快照可用上面的 `generate-sdk` 命令生成 C++ SDK。
+默认注入后可在本次 Dumper 终端内按 **F5** 进行限时采集，或按 **F6** 开始不设时间、对象槽位与网络遍历预算的 SDK 采集；F6 再按一次会停止当前采集。F5 首次快照保存在采集根目录，后续快照保存在 `sdk_snapshot_N` 独立目录。`sdk_hotkey=0` 可恢复自动采集，F6 由 `sdk_live_hotkey` 单独控制；专用 gameplay/friend/character profile 保持自动初始化。后续快照可用上面的 `generate-sdk` 命令生成 C++ SDK。
 F5 成功后自动生成的 C++ SDK 正文固定保存在 `out/sdk/CppSDK`，由独立生成器处理，旧版保留为同级 `CppSDK.previous_*`。采集失败可再次按 F5 重试；运行中变化的蓝图按类型复核，剔除清单保存在 `excluded_types`。
 Windows 占用固定目录时，完整新版保存在同级 `CppSDK.ready_*`，以 `sdk_body_state.json` 的 `sdk_output` 为实际路径。Runtime 身份句柄、GC 保护、多场景合并、对齐证据与参数名称迁移见 [生命周期与覆盖修复](docs/SDK_LIFECYCLE_REPAIR_2026-11-22.md)。
 

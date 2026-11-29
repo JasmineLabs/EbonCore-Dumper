@@ -1,9 +1,15 @@
 #pragma once
 #include "../common/ebon_common.hpp"
+#include <limits>
 #include <optional>
 #include "ebon_network_runtime.hpp"
 
 namespace ebon {
+class CaptureCancelled final : public std::runtime_error {
+public:
+    CaptureCancelled():std::runtime_error("reflection capture cancelled by F6"){}
+};
+
 struct Layout {
     std::int64_t poolBlocks=16,poolBlock=8,poolCursor=12,nameShift=6,nameWide=1,nameHeader=2,nameStride=2,nameBits=16;
     std::int64_t chunks=16,numElements=36,maxElements=32,numChunks=44,maxChunks=40,itemStride=24,itemObject=0,elementsPerChunk=65536;
@@ -15,7 +21,9 @@ struct Layout {
     std::int64_t functionFlags=176,functionParmsSize=182,functionNative=216,enumNames=64,enumStride=16;
     std::int64_t functionRpcId=-1,functionRpcResponseId=-1,propertyRepIndex=-1,propertyRepCondition=-1,propertyRepNotify=-1;
     std::int64_t maxObjects=2000000,maxFields=4096,maxNameLength=1023,maxTypeSize=16777216,scanMb=512;
+    bool unboundedCapture=false;
     explicit Layout(const Config& c) {
+        unboundedCapture=c.number("sdk_unbounded_capture",0)!=0;
 #define EBON_LAYOUT(member,key) member=c.number(key,member)
         EBON_LAYOUT(poolBlocks,"name_pool_blocks_offset");EBON_LAYOUT(poolBlock,"name_pool_current_block_offset");EBON_LAYOUT(poolCursor,"name_pool_current_byte_cursor_offset");
         EBON_LAYOUT(nameShift,"name_entry_length_shift");EBON_LAYOUT(nameWide,"name_entry_wide_mask");EBON_LAYOUT(nameHeader,"name_entry_header_size");EBON_LAYOUT(nameStride,"name_entry_stride");EBON_LAYOUT(nameBits,"name_block_bits");
@@ -38,7 +46,10 @@ struct Layout {
         if(itemFlags<0||itemSerial<0||itemFlags+4>itemStride||itemSerial+4>itemStride||itemObject+8>itemStride)throw std::runtime_error("object item identity exceeds stride");
         for(auto n:{objFlags,functionRpcId,functionRpcResponseId,propertyRepIndex,propertyRepCondition,propertyRepNotify})
             if(n< -1||n>4096)throw std::runtime_error("network layout offset outside supported -1..4096");
-        if(nameShift<0||nameShift>15||nameHeader<2||nameHeader>16||nameStride<1||nameStride>8||nameBits<12||nameBits>20||nameNumber<4||nameNumber>12||itemStride<8||itemStride>128||elementsPerChunk<256||elementsPerChunk>1048576||maxObjects<1||maxObjects>10000000||maxFields<1||maxFields>65536||maxNameLength<4||maxNameLength>4096||maxTypeSize<1||maxTypeSize>268435456||scanMb<1||scanMb>4096||enumStride<16||enumStride>64)throw std::runtime_error("layout bounds invalid");
+        const auto maxObjectLimit=unboundedCapture?std::numeric_limits<std::int32_t>::max():10000000;
+        const auto maxFieldLimit=unboundedCapture?std::numeric_limits<std::int64_t>::max():65536;
+        const auto maxScanLimit=unboundedCapture?std::numeric_limits<std::int64_t>::max()/(1024*1024):4096;
+        if(nameShift<0||nameShift>15||nameHeader<2||nameHeader>16||nameStride<1||nameStride>8||nameBits<12||nameBits>20||nameNumber<4||nameNumber>12||itemStride<8||itemStride>128||elementsPerChunk<256||elementsPerChunk>1048576||maxObjects<1||maxObjects>maxObjectLimit||maxFields<1||maxFields>maxFieldLimit||maxNameLength<4||maxNameLength>4096||maxTypeSize<1||maxTypeSize>268435456||scanMb<1||scanMb>maxScanLimit||enumStride<16||enumStride>64)throw std::runtime_error("layout bounds invalid");
     }
 };
 struct Object {std::int32_t index=0;std::uint64_t address=0,klass=0;std::string name,className,path;};
@@ -68,14 +79,41 @@ struct Type {
     bool complete=true;
 };
 class Reflection {
-    const MemoryReader& mem_;const Config& config_;Module module_;Layout l_;
+    const MemoryReader& mem_;
+    mutable const MemoryReader* reader_=&mem_;
+    const Config& config_;Module module_;Layout l_;
     std::uint64_t pool_=0,objects_=0,chunkTable_=0;std::int32_t count_=0,block_=0,cursor_=0;
     bool layoutVerified_=false,propertyLayoutVerified_=false;
     bool propertyLayoutInferred_=false;
     ULONGLONG deadline_=0;
+    std::function<bool()> cancellationCheck_;
     mutable std::string lastArrayFailure_;
     mutable std::map<std::uint32_t,std::string> names_;
+    mutable std::uint64_t poolBoundsAddr_=0;
+    mutable std::uint32_t poolInitialBlock_=0,poolInitialCursor_=0,poolCurrent_=0,poolCursor_=0;
+    mutable bool poolBoundsLoaded_=false;
     std::map<std::uint64_t,Object> objectMap_;
+    struct ReaderScope {
+        const MemoryReader*& slot_;
+        const MemoryReader* previous_;
+        ReaderScope(const MemoryReader*& slot,const MemoryReader* next):slot_(slot),previous_(slot){slot_=next;}
+        ~ReaderScope(){slot_=previous_;}
+        ReaderScope(const ReaderScope&)=delete;ReaderScope& operator=(const ReaderScope&)=delete;
+    };
+    void resetPoolBounds()const {
+        poolBoundsAddr_=0;poolInitialBlock_=poolInitialCursor_=poolCurrent_=poolCursor_=0;poolBoundsLoaded_=false;
+    }
+    bool readAlignment(std::uint64_t address,std::uint32_t& alignment)const {
+        bool ok=false;
+        if(l_.structAlignmentWidth==2){std::uint16_t value=0;ok=read(address,l_.structAlignment,value);alignment=value;}
+        else ok=read(address,l_.structAlignment,alignment);
+        return ok&&alignment&&alignment<=64&&(alignment&(alignment-1))==0;
+    }
+    static std::int32_t alignedStructSize(std::int32_t reflected,std::uint32_t alignment) {
+        if(reflected<=0||!alignment)return reflected;
+        const auto aligned=((std::int64_t)reflected+alignment-1)&~((std::int64_t)alignment-1);
+        return aligned<=std::numeric_limits<std::int32_t>::max()?(std::int32_t)aligned:reflected;
+    }
 public:
     // Called between bounded batches, including while a single discovery pass runs.
     std::function<void(const char*,std::uint64_t,std::uint64_t)> onProgress;
@@ -85,7 +123,9 @@ public:
     std::uint64_t progressDone=0,progressTotal=0;
     void report(const char* phase,std::uint64_t done,std::uint64_t total){progressPhase=phase;progressDone=done;progressTotal=total;if(onProgress)onProgress(phase,done,total);}
     void setDeadline(ULONGLONG deadline){deadline_=deadline;}
-    void checkDeadline()const {if(deadline_&&GetTickCount64()>=deadline_)throw std::runtime_error("reflection deadline exceeded");}
+    void setCancellationCheck(std::function<bool()> check){cancellationCheck_=std::move(check);}
+    void checkCancelled()const {if(cancellationCheck_&&cancellationCheck_())throw CaptureCancelled();}
+    void checkDeadline()const {checkCancelled();if(deadline_&&GetTickCount64()>=deadline_)throw std::runtime_error("reflection deadline exceeded");}
     std::vector<Object> objects;std::vector<Type> types;std::vector<std::string> errors,unresolved,optionalUnresolved;
     std::string moduleSha256;
     std::vector<std::uint64_t> poolCandidates,arrayCandidates;
@@ -95,6 +135,7 @@ public:
     std::vector<std::string> classNetworkTables;
     std::vector<std::string> networkCacheCandidates;
     NetworkRuntimeResult runtimeNetwork;
+    std::optional<NetworkScanProgress> networkScanProgress;
     std::size_t rpcCount=0,replicatedPropertyCount=0;
     std::size_t nullSlots=0,invalidObjects=0,propertyCount=0;
     explicit Reflection(const MemoryReader& m,const Config& c,Module module):mem_(m),config_(c),module_(std::move(module)),l_(c){}
@@ -106,19 +147,67 @@ public:
         return layoutVerified_&&propertyLayoutVerified_&&objects.size()>=minObjects&&
                types.size()>=minTypes&&propertyCount>=minProperties;
     }
-    template<class T> bool read(std::uint64_t a,std::int64_t off,T& value)const{return off>=0&&a+(std::uint64_t)off>=a&&mem_.get(a+(std::uint64_t)off,value);}
-    bool ptr(std::uint64_t p)const {std::uint64_t first=0;return p>=0x10000&&!(p&7)&&mem_.get(p,first);}
+    template<class T> bool read(std::uint64_t a,std::int64_t off,T& value)const{return off>=0&&a+(std::uint64_t)off>=a&&reader_->get(a+(std::uint64_t)off,value);}
+    bool ptr(std::uint64_t p)const {std::uint64_t first=0;return p>=0x10000&&!(p&7)&&reader_->get(p,first);}
     bool plausible(const std::string& s)const {if(s.empty()||s.size()>16384)return false;for(unsigned char c:s)if(c<32||c==127)return false;return true;}
     std::string entry(std::uint64_t pool,std::uint32_t id)const {
         const auto index=id>>l_.nameBits,mask=(1u<<l_.nameBits)-1;
-        std::uint32_t current=0,cursor=0;std::uint64_t block=0;
-        if(!read(pool,l_.poolBlock,current)||!read(pool,l_.poolCursor,cursor)||current>=8192||index>current||!read(pool,l_.poolBlocks+index*8,block)||!ptr(block))return {};
-        std::uint64_t offset=(id&mask)*l_.nameStride;std::uint16_t h=0;
-        if(!mem_.get(block+offset,h))return {};auto len=h>>l_.nameShift;bool isWide=(h&l_.nameWide)!=0;
-        if(len<1||len>l_.maxNameLength)return {};std::size_t bytes=(std::size_t)len*(isWide?2:1);auto end=offset+l_.nameHeader+bytes;
-        if(end>((std::uint64_t)1<<l_.nameBits)*l_.nameStride||(index==current&&end>cursor))return {};
-        if(isWide){std::wstring w(len,L'\0');if(!mem_.copy(block+offset+l_.nameHeader,w.data(),bytes))return {};try {auto s=utf8(w);return plausible(s)?s:std::string();}catch(...){return {};}}
-        std::string s(len,'\0');if(!mem_.copy(block+offset+l_.nameHeader,s.data(),bytes)||!plausible(s))return {};try{wide(s);}catch(...){return {};}return s;
+        if(pool!=poolBoundsAddr_){resetPoolBounds();poolBoundsAddr_=pool;}
+        if(!poolBoundsLoaded_){
+            if(!mem_.getUncached(pool+l_.poolBlock,poolInitialBlock_)||
+               !mem_.getUncached(pool+l_.poolCursor,poolInitialCursor_)||
+               poolInitialBlock_>=8192)return {};
+            poolCurrent_=poolInitialBlock_;
+            poolCursor_=poolInitialCursor_;
+            poolBoundsLoaded_=true;
+        }
+        const std::uint64_t offset=(id&mask)*l_.nameStride;
+        const auto minEnd=offset+l_.nameHeader;
+        if(index>poolCurrent_||(index==poolCurrent_&&minEnd>poolCursor_)){
+            std::uint32_t freshBlock=0,freshCursor=0;
+            if(!mem_.getUncached(pool+l_.poolBlock,freshBlock)||
+               !mem_.getUncached(pool+l_.poolCursor,freshCursor)||
+               freshBlock>=8192)return {};
+            poolCurrent_=freshBlock;
+            poolCursor_=freshCursor;
+        }
+        if(index>poolCurrent_)return {};
+        std::uint64_t block=0,first=0;
+        const bool tailBlock=index>=poolInitialBlock_;
+        const bool blockRead=tailBlock
+            ?mem_.getUncached(pool+l_.poolBlocks+index*8,block)
+            :mem_.get(pool+l_.poolBlocks+index*8,block);
+        if(!blockRead||block<0x10000||(block&7)||
+           !(tailBlock?mem_.getUncached(block,first):mem_.get(block,first)))return {};
+        const auto readEntry=[&](std::uint64_t at,void* out,std::size_t size,bool uncached){
+            return uncached?mem_.copyUncached(at,out,size):mem_.copy(at,out,size);
+        };
+        const bool tailHeader=index>poolInitialBlock_||(index==poolInitialBlock_&&minEnd>poolInitialCursor_);
+        std::uint16_t h=0;
+        if(!readEntry(block+offset,&h,sizeof(h),tailHeader))return {};
+        auto len=h>>l_.nameShift;bool isWide=(h&l_.nameWide)!=0;
+        if(len<1||len>l_.maxNameLength)return {};
+        std::size_t bytes=(std::size_t)len*(isWide?2:1);
+        auto end=offset+l_.nameHeader+bytes;
+        if(end>((std::uint64_t)1<<l_.nameBits)*l_.nameStride)return {};
+        if(index==poolCurrent_&&end>poolCursor_){
+            std::uint32_t freshBlock=0,freshCursor=0;
+            if(!mem_.getUncached(pool+l_.poolBlock,freshBlock)||
+               !mem_.getUncached(pool+l_.poolCursor,freshCursor)||
+               freshBlock>=8192)return {};
+            poolCurrent_=freshBlock;
+            poolCursor_=freshCursor;
+            if(index>poolCurrent_||(index==poolCurrent_&&end>poolCursor_))return {};
+        }
+        const bool tailPayload=index>poolInitialBlock_||(index==poolInitialBlock_&&end>poolInitialCursor_);
+        if(isWide){
+            std::wstring w(len,L'\0');
+            if(!readEntry(block+offset+l_.nameHeader,w.data(),bytes,tailPayload))return {};
+            try {auto s=utf8(w);return plausible(s)?s:std::string();}catch(...){return {};}
+        }
+        std::string s(len,'\0');
+        if(!readEntry(block+offset+l_.nameHeader,s.data(),bytes,tailPayload)||!plausible(s))return {};
+        try{wide(s);}catch(...){return {};}return s;
     }
     bool validatePool(std::uint64_t p)const {
         if(entry(p,0)!="None")return false;std::uint64_t block=0;if(!read(p,l_.poolBlocks,block))return false;
@@ -130,18 +219,18 @@ public:
         // FName instance numbers near INT32_MAX are used by valid engine objects.
         // An arbitrary decimal cap discarded these objects and their descendants.
         std::uint32_t id=0,number=0;if(!read(a,off,id)||!read(a,off+l_.nameNumber,number))return {};
-        auto it=names_.find(id);std::string s;if(it!=names_.end())s=it->second;else{s=entry(pool_,id);names_[id]=s;}
+        auto it=names_.find(id);std::string s;if(it!=names_.end())s=it->second;else{s=entry(pool_,id);if(!s.empty())names_[id]=s;}
         if(!s.empty()&&number)s+="_"+std::to_string(number-1);return s;
     }
     std::string nameDiagnostic(std::uint64_t address)const {
         std::uint32_t id=0,number=0,current=0,cursor=0;
         read(address,l_.objName,id);read(address,l_.objName+l_.nameNumber,number);
-        read(pool_,l_.poolBlock,current);read(pool_,l_.poolCursor,cursor);
+        mem_.getUncached(pool_+l_.poolBlock,current);mem_.getUncached(pool_+l_.poolCursor,cursor);
         std::uint64_t block=0;
-        read(pool_,l_.poolBlocks+(id>>l_.nameBits)*8,block);
+        mem_.getUncached(pool_+l_.poolBlocks+(id>>l_.nameBits)*8,block);
         const auto entryAddress=block+(id&((1u<<l_.nameBits)-1))*l_.nameStride;
         std::array<unsigned char,32> bytes{};
-        const bool readable=mem_.copy(entryAddress,bytes.data(),bytes.size());
+        const bool readable=mem_.copyUncached(entryAddress,bytes.data(),bytes.size());
         std::ostringstream result;
         result<<" id="<<hex(id)<<" number="<<number<<" pool_block="<<current<<" cursor="<<cursor
               <<" entry="<<hex(entryAddress)<<" bytes=";
@@ -151,16 +240,16 @@ public:
     }
     bool objectBasic(std::uint64_t p)const {
         if(!ptr(p))return false;std::uint64_t v=0,klass=0;std::int32_t idx=-1;
-        return mem_.get(p,v)&&mem_.executable(v==0?0:([&](){std::uint64_t fn=0;return mem_.get(v,fn)?fn:0;})())&&read(p,l_.objClass,klass)&&ptr(klass)&&read(p,l_.objIndex,idx)&&idx>=0&&idx<l_.maxObjects&&plausible(name(p,l_.objName));
+        return reader_->get(p,v)&&mem_.executable(v==0?0:([&](){std::uint64_t fn=0;return mem_.get(v,fn)?fn:0;})())&&read(p,l_.objClass,klass)&&ptr(klass)&&read(p,l_.objIndex,idx)&&idx>=0&&idx<l_.maxObjects&&plausible(name(p,l_.objName));
     }
     bool arrayHeader(std::uint64_t p,std::uint64_t& table,std::int32_t& n)const {
         std::int32_t max=0,nc=0,mc=0;
         if(!read(p,l_.chunks,table)||!ptr(table)||!read(p,l_.numElements,n)||!read(p,l_.maxElements,max)||!read(p,l_.numChunks,nc)||!read(p,l_.maxChunks,mc))return false;
-        if(n<3||n>l_.maxObjects||max<n||max>100000000||nc<1||nc>mc||mc>16384||(std::int64_t)nc*l_.elementsPerChunk<n||(std::int64_t)(nc-1)*l_.elementsPerChunk>=n)return false;
-        std::uint64_t first=0,last=0;return mem_.get(table,first)&&ptr(first)&&mem_.get(table+(nc-1)*8,last)&&ptr(last);
+        if(n<3||n>l_.maxObjects||max<n||(!l_.unboundedCapture&&max>100000000)||nc<1||nc>mc||(!l_.unboundedCapture&&mc>16384)||(std::int64_t)nc*l_.elementsPerChunk<n||(std::int64_t)(nc-1)*l_.elementsPerChunk>=n)return false;
+        std::uint64_t first=0,last=0;return reader_->get(table,first)&&ptr(first)&&reader_->get(table+(nc-1)*8,last)&&ptr(last);
     }
     std::uint64_t objectAt(std::uint64_t table,std::int32_t i)const {
-        std::uint64_t chunk=0,obj=0;if(i<0||!mem_.get(table+(i/l_.elementsPerChunk)*8,chunk)||!ptr(chunk)||!read(chunk,(i%l_.elementsPerChunk)*l_.itemStride+l_.itemObject,obj))return 0;return obj;
+        std::uint64_t chunk=0,obj=0;if(i<0||!reader_->get(table+(i/l_.elementsPerChunk)*8,chunk)||!ptr(chunk)||!read(chunk,(i%l_.elementsPerChunk)*l_.itemStride+l_.itemObject,obj))return 0;return obj;
     }
     bool validateArray(std::uint64_t p)const {
         lastArrayFailure_.clear();std::uint64_t table=0;std::int32_t n=0;if(!arrayHeader(p,table,n)){lastArrayFailure_="invalid chunk/count header";return false;}int seen=0,valid=0,classMeta=0;
@@ -218,8 +307,8 @@ public:
                             const auto n=u32(l_.numElements),max=u32(l_.maxElements);
                             const auto nc=u32(l_.numChunks),mc=u32(l_.maxChunks);
                             const auto table=u64(l_.chunks);
-                            if(n<3||n>(std::uint64_t)l_.maxObjects||max<n||max>100000000||
-                               nc<1||nc>mc||mc>16384||(std::uint64_t)nc*l_.elementsPerChunk<n||
+                            if(n<3||n>(std::uint64_t)l_.maxObjects||max<n||(!l_.unboundedCapture&&max>100000000)||
+                               nc<1||nc>mc||(!l_.unboundedCapture&&mc>16384)||(std::uint64_t)nc*l_.elementsPerChunk<n||
                                (std::uint64_t)(nc-1)*l_.elementsPerChunk>=n||table<0x10000||
                                (table&7)||table>=0x0000800000000000ull)continue;
                             if(validateArray(pos+i))arrayCandidates.push_back(pos+i);
@@ -236,7 +325,7 @@ public:
     bool discover() {
         checkDeadline();
         errors.clear();unresolved.clear();poolCandidates.clear();arrayCandidates.clear();
-        pool_=objects_=chunkTable_=0;layoutVerified_=false;names_.clear();
+        pool_=objects_=chunkTable_=0;layoutVerified_=false;names_.clear();resetPoolBounds();
         const auto np=config_.number("name_pool_rva",0),oa=config_.number("object_array_rva",0);if(np<0||oa<0)throw std::runtime_error("RVA must be nonnegative");
         if(np){pool_=module_.base+np;if((std::uint64_t)np>=module_.size||!validatePool(pool_)){errors.push_back("configured name pool did not validate");return false;}}
         else {scan(true);if(poolCandidates.size()!=1){errors.push_back("name pool discovery requires one validated candidate; found "+std::to_string(poolCandidates.size()));return false;}pool_=poolCandidates.front();}
@@ -318,7 +407,7 @@ public:
                 const auto extra=l_.propOffset+0x2c;
                 const auto extent=extra+((p.type=="ClassProperty"||p.type=="SoftClassProperty"||p.type=="EnumProperty"||p.type=="MapProperty")?16:8);
                 std::vector<std::uint8_t> raw((std::size_t)extent);
-                if(mem_.copy(field,raw.data(),raw.size())){
+                if(reader_->copy(field,raw.data(),raw.size())){
                     std::ostringstream encoded;for(auto byte:raw)encoded<<std::hex<<std::setw(2)<<std::setfill('0')<<(unsigned)byte;
                     p.headerEvidence=encoded.str();
                 }
@@ -361,8 +450,11 @@ public:
                 const auto found=objectMap_.find(address);
                 bool accepted=readable&&found!=objectMap_.end()&&targetMatches(found->second);
                 if(accepted&&type=="StructProperty"){
-                    std::int32_t reflected=0;
-                    accepted=read(address,l_.structSize,reflected)&&reflected==size;
+                    std::int32_t reflected=0;std::uint32_t targetAlign=0;
+                    ReaderScope targetScope(reader_,&mem_);
+                    accepted=read(address,l_.structSize,reflected)&&reflected>=0&&
+                             (reflected==size||(reflected==0&&size==1)||
+                              (readAlignment(address,targetAlign)&&alignedStructSize(reflected,targetAlign)==size));
                 }
                 if(accepted)matches[found->second.path]=offset;
             }
@@ -372,7 +464,7 @@ public:
         }
         if(type=="BoolProperty"){
             std::uint8_t bytes[4]{};
-            if(mem_.copy(field+extra,bytes,sizeof(bytes))&&bytes[0]>=1&&bytes[0]<=8&&bytes[1]<bytes[0]&&
+            if(reader_->copy(field+extra,bytes,sizeof(bytes))&&bytes[0]>=1&&bytes[0]<=8&&bytes[1]<bytes[0]&&
                bytes[2]&&(bytes[2]&(bytes[2]-1))==0&&bytes[3]&&(bytes[3]==255||bytes[3]==bytes[2])){
                 mask=bytes[3];
                 result+=",\"bool_mask\":"+std::to_string(bytes[3])+",\"byte_mask\":"+std::to_string(bytes[2])+",\"byte_offset\":"+std::to_string(bytes[1]);
@@ -409,16 +501,22 @@ public:
         if(!arrayHeader(objects_,chunkTable_,count_)){errors.push_back("object array changed before collection");return false;}
         objects.clear();types.clear();objectMap_.clear();optionalUnresolved.clear();invalidObjectSamples.clear();fieldLayoutProbes.clear();
         excludedTypes.clear();
+        networkScanProgress.reset();
         const bool liveSdk=config_.number("sdk_live_capture",0)!=0;
         std::size_t typeCandidates=0;
         std::unordered_map<std::string,bool> typePaths;
-        names_.clear();
+        names_.clear();resetPoolBounds();
         nullSlots=invalidObjects=propertyCount=rpcCount=replicatedPropertyCount=0;propertyLayoutVerified_=false;
         for(std::int32_t i=0;i<count_;++i){if((i&255)==0){checkDeadline();report("objects",i,count_);}auto address=objectAt(chunkTable_,i);if(!address){++nullSlots;continue;}Object o;o.address=address;o.index=i;std::int32_t actual=-1;
             if(!objectBasic(address)||!read(address,l_.objIndex,actual)||actual!=i||!read(address,l_.objClass,o.klass)){
                 if(invalidObjectSamples.size()<20){read(address,l_.objIndex,actual);invalidObjectSamples.push_back("slot="+std::to_string(i)+" address="+hex(address)+" index="+std::to_string(actual)+" name="+name(address,l_.objName)+nameDiagnostic(address));}
                 ++invalidObjects;continue;
-            }o.name=name(address,l_.objName);o.className=name(o.klass,l_.objName);o.path=path(address);if(!plausible(o.path)||!plausible(o.className)){
+            }
+            std::uint32_t objFlags=0;
+            if(liveSdk&&(!read(address,l_.objFlags,objFlags)||(objFlags&0x0001c000u))){
+                ++invalidObjects;continue;
+            }
+            o.name=name(address,l_.objName);o.className=name(o.klass,l_.objName);o.path=path(address);if(!plausible(o.path)||!plausible(o.className)){
                 if(invalidObjectSamples.size()<20)invalidObjectSamples.push_back("slot="+std::to_string(i)+" address="+hex(address)+" name="+o.name+" class="+o.className+" invalid path/class"+nameDiagnostic(address));
                 ++invalidObjects;continue;
             }objects.push_back(o);objectMap_[address]=o;}
@@ -435,16 +533,17 @@ public:
                 runtimeVtables.push_back(record+"]}");
             }
         }
+        LivePageReader liveMem(mem_);
         std::size_t processed=0;
         for(const auto& o:objects){if((processed&127)==0){checkDeadline();report("types",processed,objects.size());}++processed;Type t;t.address=o.address;t.name=o.name;t.path=o.path;
             if(o.className=="Class"||o.className=="BlueprintGeneratedClass"||(o.className.size()>14&&o.className.substr(o.className.size()-14)=="GeneratedClass"))t.kind="class";
             else if(o.className=="ScriptStruct"||o.className=="UserDefinedStruct")t.kind="struct";else if(o.className=="Function"||o.className=="DelegateFunction"||o.className=="SparseDelegateFunction")t.kind="function";else if(o.className=="Enum"||o.className=="UserDefinedEnum")t.kind="enum";else continue;
             ++typeCandidates;
-            if(liveSdk)typePaths.emplace(t.path,true);
+            if(liveSdk){typePaths.emplace(t.path,true);liveMem.reset();}
+            ReaderScope liveScope(reader_,liveSdk?static_cast<const MemoryReader*>(&liveMem):&mem_);
             if(liveSdk){
-                // Refresh each type and its fields together: the earlier object
-                // inventory may precede Blueprint unloading or replacement.
-                mem_.refresh();
+                // Re-read each type and its fields through liveMem without clearing
+                // SnapshotReader's FNamePool or executable-page caches.
                 std::int32_t index=-1;std::uint64_t klass=0;std::uint32_t flags=0;
                 if(objectAt(chunkTable_,o.index)!=o.address||!read(o.address,l_.objIndex,index)||index!=o.index||
                    !read(o.address,l_.objClass,klass)||klass!=o.klass||name(o.address,l_.objName)!=o.name||
@@ -458,16 +557,13 @@ public:
             if(liveSdk){
                 header.resize((std::size_t)std::max({l_.objName+l_.nameNumber+4,l_.objClass+8,l_.objFlags+4,
                     l_.objIndex+4,l_.structSuper+8,l_.structFields+8,l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth}));
-                if(!mem_.copy(t.address,header.data(),header.size())){
+                if(!reader_->copy(t.address,header.data(),header.size())){
                     excludedTypes.push_back(t.path+": unreadable live type header");continue;
                 }
             }
             if(t.kind!="enum"){std::int32_t size=0;std::uint64_t super=0;if(read(t.address,l_.structSize,size)&&size>=0&&size<=l_.maxTypeSize)t.size=size;else {t.complete=false;errors.push_back("invalid UStruct size: "+t.path);}
-                std::uint32_t alignment=0;bool alignmentRead=false;
-                if(l_.structAlignmentWidth==2){std::uint16_t value=0;alignmentRead=read(t.address,l_.structAlignment,value);alignment=value;}
-                else alignmentRead=read(t.address,l_.structAlignment,alignment);
-                if(alignmentRead&&alignment&&alignment<=64&&(alignment&(alignment-1))==0&&t.size&&
-                   (t.kind=="class"||!*t.size||*t.size%alignment==0))t.alignment=alignment;
+                std::uint32_t alignment=0;
+                if(readAlignment(t.address,alignment)&&t.size)t.alignment=alignment;
                 if(read(t.address,l_.structSuper,super)){if(super&&objectMap_.count(super))t.super=objectMap_.at(super).path;else if(super){t.complete=false;errors.push_back("super is absent from object inventory: "+t.path);}}else{t.complete=false;errors.push_back("unreadable SuperStruct: "+t.path);}
                 if(t.kind=="function"){std::uint32_t flags=0;std::uint16_t ps=0;std::uint64_t fn=0;if(read(t.address,l_.functionFlags,flags))t.flags=flags;if(read(t.address,l_.functionParmsSize,ps)&&(!t.size||ps<=*t.size))t.parameterSize=ps;else{t.complete=false;errors.push_back("unreadable function parameter size: "+t.path);}if(read(t.address,l_.functionNative,fn)&&fn>=module_.base&&fn<module_.base+module_.size&&mem_.executable(fn))t.nativeRva=fn-module_.base;
                     if(flags&0x40){++rpcCount;std::uint16_t id=0;if(l_.functionRpcId>=0&&read(t.address,l_.functionRpcId,id))t.rpcId=id;if(l_.functionRpcResponseId>=0&&read(t.address,l_.functionRpcResponseId,id))t.rpcResponseId=id;}
@@ -479,10 +575,10 @@ public:
                     }
             }else {std::uint64_t data=0;std::int32_t n=0,capacity=0;
                 if(!read(t.address,l_.enumNames,data)||!read(t.address,l_.enumNames+8,n)||!read(t.address,l_.enumNames+12,capacity)||n<0||n>65536||capacity<n||capacity>1000000||(n&&!ptr(data))){t.complete=false;errors.push_back("invalid enum array: "+t.path);}
-                else for(int i=0;i<n;++i){auto at=data+(std::uint64_t)i*l_.enumStride;auto en=name(at,0);std::int64_t v=0;if(!plausible(en)||!mem_.get(at+8,v)){t.complete=false;errors.push_back("invalid enum item: "+t.path);break;}t.enumValues.push_back({en,v});}}
+                else for(int i=0;i<n;++i){auto at=data+(std::uint64_t)i*l_.enumStride;auto en=name(at,0);std::int64_t v=0;if(!plausible(en)||!reader_->get(at+8,v)){t.complete=false;errors.push_back("invalid enum item: "+t.path);break;}t.enumValues.push_back({en,v});}}
             if(liveSdk){
-                mem_.refresh();std::vector<std::uint8_t> after(header.size());
-                if(!mem_.copy(t.address,after.data(),after.size())||after!=header){
+                liveMem.reset();std::vector<std::uint8_t> after(header.size());
+                if(!reader_->copy(t.address,after.data(),after.size())||after!=header){
                     t.complete=false;errors.push_back("type header changed while reading its fields: "+t.path);
                 }
             }
@@ -495,7 +591,7 @@ public:
             if(t.kind=="class"||t.kind=="struct"){
                 const auto bytes=(std::size_t)std::max(l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth);
                 std::vector<std::uint8_t> raw(bytes);
-                if(mem_.copy(t.address,raw.data(),raw.size())){
+                if(reader_->copy(t.address,raw.data(),raw.size())){
                     std::ostringstream encoded;for(auto byte:raw)encoded<<std::hex<<std::setw(2)<<std::setfill('0')<<(unsigned)byte;
                     t.headerEvidence=encoded.str();
                 }
@@ -655,7 +751,9 @@ public:
         }
         out+="],\"class_tables\":[";for(std::size_t i=0;i<classNetworkTables.size();++i){if(i)out+=',';out+=classNetworkTables[i];}
         out+="],\"active_network_objects\":[";first=true;
+        std::size_t writtenObjects=0;
         for(const auto& o:objects){
+            if((writtenObjects++&255)==0)checkCancelled();
             if(o.name.compare(0,9,"Default__")==0)continue;
             if(o.className.find("NetDriver")==std::string::npos&&o.className.find("NetConnection")==std::string::npos&&o.className.find("ReplicationBridge")==std::string::npos)continue;
             if(!first)out+=',';first=false;out+="{\"path\":"+quote(o.path)+",\"class\":"+quote(o.className)+",\"address\":"+quote(hex(o.address))+"}";
@@ -809,23 +907,42 @@ public:
         }
         const std::function<void()> check=[&](){checkDeadline();};
         NetworkRuntimeDecoder decoder(mem_,classes,fields,check);
-        report("network_runtime",0,roots.size());
-        const auto scanMs=config_.number("network_scan_budget_ms",20000);
-        if(scanMs<1000||scanMs>120000)throw std::runtime_error("network_scan_budget_ms must be in 1000..120000");
+        const bool unboundedCapture=config_.number("sdk_unbounded_capture",0)!=0;
+        const auto scanMs=unboundedCapture?0:config_.number("network_scan_budget_ms",20000);
+        if(!unboundedCapture&&(scanMs<1000||scanMs>120000))throw std::runtime_error("network_scan_budget_ms must be in 1000..120000");
         const auto bounded=[&](const char* key,std::int64_t fallback,std::int64_t low,std::int64_t high){
             const auto n=config_.number(key,fallback);
             if(n<low||n>high)throw std::runtime_error(std::string(key)+" outside supported bounds");return n;
         };
         NetworkScanLimits limits;
-        limits.maxNodes=(std::size_t)bounded("network_max_nodes",32768,1,262144);
-        limits.maxQueuedNodes=(std::size_t)bounded("network_max_queue",65536,1,524288);
-        limits.maxBytes=(std::size_t)bounded("network_evidence_mb",16,1,64)*1024*1024;
-        limits.maxTraversalBytes=(std::size_t)bounded("network_traversal_mb",64,1,512)*1024*1024;
-        limits.maxDepth=(unsigned)bounded("network_max_depth",4,1,8);
-        limits.retainGraph=bounded("network_capture_graph",1,0,1)!=0;
-        runtimeNetwork=decoder.scan(roots,module_,(unsigned)scanMs,allObjects,rootSizes,limits);
+        if(unboundedCapture){
+            limits.maxNodes=std::numeric_limits<std::size_t>::max();
+            limits.maxQueuedNodes=std::numeric_limits<std::size_t>::max();
+            limits.maxBytes=std::numeric_limits<std::size_t>::max();
+            limits.maxTraversalBytes=std::numeric_limits<std::size_t>::max();
+            limits.maxDepth=std::numeric_limits<unsigned>::max();
+            limits.retainGraph=true;
+        }else{
+            limits.maxNodes=(std::size_t)bounded("network_max_nodes",32768,1,262144);
+            limits.maxQueuedNodes=(std::size_t)bounded("network_max_queue",65536,1,524288);
+            limits.maxBytes=(std::size_t)bounded("network_evidence_mb",16,1,64)*1024*1024;
+            limits.maxTraversalBytes=(std::size_t)bounded("network_traversal_mb",64,1,512)*1024*1024;
+            limits.maxDepth=(unsigned)bounded("network_max_depth",4,1,8);
+            limits.retainGraph=bounded("network_capture_graph",1,0,1)!=0;
+        }
+        ULONGLONG lastProgress=0;
+        const auto reportNetworkProgress=[&](const NetworkScanProgress& progress){
+            networkScanProgress=progress;
+            progressDone=progress.nodes;
+            progressTotal=progress.nodes+progress.pendingNodes;
+            const auto now=GetTickCount64();
+            if(progressPhase!="network_runtime"||now-lastProgress>=1000){
+                lastProgress=now;
+                report("network_runtime",progressDone,progressTotal);
+            }
+        };
+        runtimeNetwork=decoder.scan(roots,module_,(unsigned)scanMs,allObjects,rootSizes,limits,reportNetworkProgress);
         networkCacheCandidates=runtimeNetwork.caches;
-        report("network_runtime",runtimeNetwork.nodes,runtimeNetwork.nodes);
     }
     std::string networkEvidenceJson()const {
         const auto bytes=[&](std::uint64_t address,std::size_t count){
@@ -855,7 +972,9 @@ public:
     void write(const std::filesystem::path& out,bool ok)const {
         std::filesystem::create_directories(out);save(out/"dump_state.json","{\"status\":\"writing\",\"success\":false}\n");
         std::ostringstream os,ts;
+        std::size_t writtenObjects=0;
         for(const auto& o:objects){
+            if((writtenObjects++&255)==0)checkCancelled();
             std::uint64_t outer=0;std::uint32_t flags=0;
             read(o.address,l_.objOuter,outer);const bool flagsRead=read(o.address,l_.objFlags,flags);
             const auto parent=objectMap_.find(outer),klass=objectMap_.find(o.klass);
@@ -866,33 +985,38 @@ public:
               <<",\"object_flags\":"<<(flagsRead?quote(hex(flags)):"null")
               <<",\"is_default_subobject\":"<<(flagsRead?((flags&0x00040000u)?"true":"false"):"null")<<"}\n";
         }
-        for(const auto& t:types){ts<<"{\"kind\":"<<quote(t.kind)<<",\"name\":"<<quote(t.name)<<",\"path\":"<<quote(t.path)<<",\"address\":"<<quote(hex(t.address))<<",\"size\":"<<(t.size?std::to_string(*t.size):"null")<<",\"alignment\":"<<(t.alignment?std::to_string(*t.alignment):"null")<<",\"parameter_size\":"<<(t.parameterSize?std::to_string(*t.parameterSize):"null")<<",\"super\":"<<(t.super.empty()?"null":quote(t.super))<<",\"flags\":"<<(t.flags?quote(hex(*t.flags)):"null")<<",\"rpc_id\":"<<(t.rpcId?std::to_string(*t.rpcId):"null")<<",\"rpc_response_id\":"<<(t.rpcResponseId?std::to_string(*t.rpcResponseId):"null")<<",\"native_rva\":"<<(t.nativeRva?quote(hex(*t.nativeRva)):"null")<<",\"complete\":"<<(t.complete?"true":"false")<<",\"fields\":[";for(std::size_t i=0;i<t.fields.size();++i){if(i)ts<<',';ts<<propertyJson(t.fields[i]);}ts<<"],\"enum_values\":[";for(std::size_t i=0;i<t.enumValues.size();++i){if(i)ts<<',';ts<<"{\"name\":"<<quote(t.enumValues[i].first)<<",\"value\":"<<t.enumValues[i].second<<'}';}ts<<"]}\n";}
+        std::size_t writtenTypes=0;
+        for(const auto& t:types){if((writtenTypes++&255)==0)checkCancelled();ts<<"{\"kind\":"<<quote(t.kind)<<",\"name\":"<<quote(t.name)<<",\"path\":"<<quote(t.path)<<",\"address\":"<<quote(hex(t.address))<<",\"size\":"<<(t.size?std::to_string(*t.size):"null")<<",\"alignment\":"<<(t.alignment?std::to_string(*t.alignment):"null")<<",\"parameter_size\":"<<(t.parameterSize?std::to_string(*t.parameterSize):"null")<<",\"super\":"<<(t.super.empty()?"null":quote(t.super))<<",\"flags\":"<<(t.flags?quote(hex(*t.flags)):"null")<<",\"rpc_id\":"<<(t.rpcId?std::to_string(*t.rpcId):"null")<<",\"rpc_response_id\":"<<(t.rpcResponseId?std::to_string(*t.rpcResponseId):"null")<<",\"native_rva\":"<<(t.nativeRva?quote(hex(*t.nativeRva)):"null")<<",\"complete\":"<<(t.complete?"true":"false")<<",\"fields\":[";for(std::size_t i=0;i<t.fields.size();++i){if((i&255)==0)checkCancelled();if(i)ts<<',';ts<<propertyJson(t.fields[i]);}ts<<"],\"enum_values\":[";for(std::size_t i=0;i<t.enumValues.size();++i){if(i)ts<<',';ts<<"{\"name\":"<<quote(t.enumValues[i].first)<<",\"value\":"<<t.enumValues[i].second<<'}';}ts<<"]}\n";}
         save(out/"objects.jsonl",os.str());save(out/"types.jsonl",ts.str());
         std::ostringstream evidence;
         evidence<<"{\"format\":\"EbonReflectionEvidence-v1\",\"module_sha256\":"<<quote(moduleSha256)
                 <<",\"size_offset\":"<<l_.structSize<<",\"alignment_offset\":"<<l_.structAlignment
                 <<",\"alignment_width\":"<<l_.structAlignmentWidth<<",\"types\":[";
         bool firstEvidence=true;
-        for(const auto& type:types)if(!type.headerEvidence.empty()){
+        std::size_t evidenceTypes=0;
+        for(const auto& type:types){if((evidenceTypes++&255)==0)checkCancelled();if(!type.headerEvidence.empty()){
             if(!firstEvidence)evidence<<',';firstEvidence=false;
             evidence<<"{\"path\":"<<quote(type.path)<<",\"address\":"<<quote(hex(type.address))
                     <<",\"bytes\":"<<quote(type.headerEvidence)<<"}";
-        }
+        }}
         evidence<<"],\"properties\":[";bool firstProperty=true;
-        for(const auto& type:types)for(const auto& field:type.fields)if(!field.headerEvidence.empty()){
+        for(std::size_t typeIndex=0;typeIndex<types.size();++typeIndex){const auto& type=types[typeIndex];if((typeIndex&255)==0)checkCancelled();for(const auto& field:type.fields)if(!field.headerEvidence.empty()){
             if(!firstProperty)evidence<<',';firstProperty=false;
             evidence<<"{\"owner\":"<<quote(type.path)<<",\"name\":"<<quote(field.name)
                     <<",\"address\":"<<quote(hex(field.address))<<",\"bytes\":"<<quote(field.headerEvidence)<<"}";
-        }
+        }}
         save(out/"reflection_evidence.json",evidence.str()+"]}\n");
         writeNetwork(out);
         writeState(out,ok);
     }
     void writeNetwork(const std::filesystem::path& out)const {
+        checkCancelled();
         save(out/"network_metadata.json",networkJson());
+        checkCancelled();
         save(out/"network_evidence.json",networkEvidenceJson());
         std::string blockIndex="{\"format\":\"EbonNetworkMemory-v1\",\"blocks\":[",memoryBytes;
         for(std::size_t i=0;i<runtimeNetwork.blocks.size();++i){
+            if((i&255)==0)checkCancelled();
             const auto& block=runtimeNetwork.blocks[i];if(i)blockIndex+=',';
             blockIndex+="{\"address\":"+quote(hex(block.first))+",\"offset\":"+std::to_string(memoryBytes.size())+",\"size\":"+std::to_string(block.second.size())+"}";
             memoryBytes.append(reinterpret_cast<const char*>(block.second.data()),block.second.size());
@@ -909,9 +1033,17 @@ public:
         auto stateText=state.str();
         stateText.insert(stateText.find('\n')+1,"  \"sdk_validated_subset\": "+std::string(config_.number("sdk_live_capture",0)?"true":"false")+
             ",\n  \"excluded_types\": "+array(excludedTypes)+",\n");
-        if(config_.number("sdk_live_capture",0))stateText.insert(stateText.find('\n')+1,
+        if(config_.number("sdk_unbounded_capture",0))stateText.insert(stateText.find('\n')+1,
+            "  \"capture_timeout_seconds\": null,\n  \"unbounded_capture\": true,\n");
+        else if(config_.number("sdk_live_capture",0))stateText.insert(stateText.find('\n')+1,
             "  \"capture_timeout_seconds\": "+std::to_string(config_.number("sdk_timeout_seconds",600))+",\n");
         std::ostringstream offsets;
+        if(networkScanProgress){
+            const auto& progress=*networkScanProgress;
+            offsets<<"  \"network_scan_progress\": {\"roots\":"<<progress.roots<<",\"nodes\":"<<progress.nodes
+                   <<",\"pending_nodes\":"<<progress.pendingNodes<<",\"traversal_bytes\":"<<progress.traversalBytes
+                   <<",\"evidence_bytes\":"<<progress.evidenceBytes<<"},\n";
+        }
         offsets<<"  \"runtime_layout\": {\"ARRAY_COUNT\":"<<l_.numElements<<",\"ARRAY_CHUNKS\":"<<l_.chunks
                <<",\"ARRAY_NUM_CHUNKS\":"<<l_.numChunks<<",\"ELEMENTS_PER_CHUNK\":"<<l_.elementsPerChunk
                <<",\"ITEM_STRIDE\":"<<l_.itemStride<<",\"ITEM_OBJECT\":"<<l_.itemObject<<",\"ITEM_FLAGS\":"<<l_.itemFlags

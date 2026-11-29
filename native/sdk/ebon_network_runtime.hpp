@@ -22,6 +22,9 @@ struct NetworkScanLimits {
     unsigned maxDepth=4;
     bool retainGraph=true;
 };
+struct NetworkScanProgress {
+    std::size_t roots=0, nodes=0, pendingNodes=0, traversalBytes=0, evidenceBytes=0;
+};
 struct NetworkRuntimeResult {
     std::vector<std::string> caches,layouts;
     std::vector<NetworkRuntimeCacheRecord> cacheRecords;
@@ -172,7 +175,8 @@ public:
     }
     NetworkRuntimeResult scan(const std::vector<std::uint64_t>& roots,const Module& module,unsigned budgetMs=15000,
                               const std::set<std::uint64_t>& objects={},const std::map<std::uint64_t,unsigned>& rootSizes={},
-                              const NetworkScanLimits& limits={})const {
+                              const NetworkScanLimits& limits={},
+                              const std::function<void(const NetworkScanProgress&)>& onProgress={})const {
         const auto maxNodes=limits.maxNodes,maxQueuedNodes=limits.maxQueuedNodes,maxBytes=limits.maxBytes;
         NetworkRuntimeResult result;std::set<std::uint64_t> cacheSeen,layoutSeen;
         std::set<std::uint64_t> layoutProbed;
@@ -212,17 +216,30 @@ public:
             if(queue.size()>=maxQueuedNodes){exhausted("queue");break;}
         }
         result.roots=queue.size();
-        const auto deadline=GetTickCount64()+budgetMs;
+        const auto deadline=budgetMs?GetTickCount64()+budgetMs:0;
+        std::size_t next=0;
+        const auto reportProgress=[&](){
+            if(onProgress)onProgress({result.roots, result.nodes, queue.size()-next, result.traversalBytes, result.bytes});
+        };
+        const auto checkProgress=[&](){
+            reportProgress();
+            check_();
+            if(!deadline||GetTickCount64()<deadline)return true;
+            exhausted("time");
+            return false;
+        };
         const auto capture=[&](std::uint64_t address,unsigned size){
             if(!size||size>1024*1024)return false;
             std::vector<std::uint8_t> bytes(size);
             if(!memory_.copy(address,bytes.data(),size)){++result.readFailures;return false;}
             return saveBytes(address,bytes);
         };
-        for(std::size_t n=0;n<queue.size()&&result.nodes<maxNodes;++n){
-            check_();if(GetTickCount64()>=deadline){exhausted("time");break;}
-            const auto node=queue[n];if(visited[node.address]>=node.size)continue;
+        while(next<queue.size()&&result.nodes<maxNodes){
+            if(!checkProgress())break;
+            const auto node=queue[next];
+            if(visited[node.address]>=node.size){++next;continue;}
             if(node.size>limits.maxTraversalBytes-result.traversalBytes){exhausted("traversal_bytes");break;}
+            ++next;
             visited[node.address]=node.size;
             std::vector<std::uint8_t> bytes(node.size);
             if(!memory_.copy(node.address,bytes.data(),bytes.size())){++result.readFailures;continue;}
@@ -233,7 +250,7 @@ public:
             // Pointer traversal includes the tail of small allocations; cache
             // header probes separately require their full 48 bytes.
             for(unsigned off=0;off+8<=bytes.size();off+=8){
-                if((off&1023)==0){check_();if(GetTickCount64()>=deadline){exhausted("time");return result;}}
+                if((off&1023)==0&&!checkProgress())return result;
                 std::int32_t weakIndex=0,serial=0;
                 if(off+48<=bytes.size()){std::memcpy(&weakIndex,bytes.data()+off+16,4);std::memcpy(&serial,bytes.data()+off+20,4);}
                 // An empty standalone header has too little evidence to be a
@@ -288,6 +305,7 @@ public:
         }
         if(result.nodes>=maxNodes)exhausted("nodes");
         if(queue.size()>=maxQueuedNodes)exhausted("queue");
+        reportProgress();
         return result;
     }
 };

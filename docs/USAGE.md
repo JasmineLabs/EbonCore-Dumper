@@ -69,15 +69,20 @@ python tools/ebon_cli.py inject-and-dump `
 
 - 注入器以 1 ms 轮询目标进程，确认模块数达到 `--min-modules`（默认 24）且 ACE 尚未装载后，用 `CreateRemoteThread` + `LoadLibraryW` 注入。
 - 注入成功后由 DLL 拉起独立 `EbonLogConsole.exe` 显示彩色日志，并追加写入 `out/ebon_inject.log`；关闭终端不影响游戏。
-- 默认 `sdk_hotkey=1`：注入后在本次 Dumper 终端里按 **F5** 开始 Dump SDK，采集线程等待注册稳定后采集，写出终态后 Python 侧再生成 SDK。`--no-sdk` 只保留 JSONL。
+- 默认 `sdk_hotkey=1`：注入后在本次 Dumper 终端里按 **F5** 开始限时 Dump SDK，采集线程等待注册稳定后采集，写出终态后 Python 侧再生成 SDK。`sdk_live_hotkey=1` 时也可按 **F6** 启动无时间、对象槽位、网络节点、字节和遍历深度预算的 SDK 采集，再按一次 F6 停止；F6 也可作为首次采集触发键。`--no-sdk` 只保留 JSONL。
 - 错失窗口会提示 `SKIP: ACE already loaded, window missed` 并安全跳过。
 - `--capture-delay 0..300` 可延后采集，用于等待复制表初始化。
 
-F5 由日志终端读取自己的控制台输入队列，写入 `<采集目录>/sdk_dump.request`；无终端时可创建同名空文件触发。等待 F5 不占用 DLL 的反射采集超时，采集延迟也从触发后开始。Python 启动流程最多等待首次触发 300 秒（另加配置的采集延迟）；收到 F5 采集进度后按照 DLL 发布的 `capture_timeout_seconds` 重新计算采集超时，并留出 120 秒写出结果的余量。
+F5 由日志终端读取自己的控制台输入队列，写入 `<采集目录>/sdk_dump.request`；无终端时可创建同名空文件触发。F6 使用连续编号的 `sdk_live_toggle_N.request` 队列，第一次请求启动完整采集，下一次请求在遍历或写出阶段取消。等待 F5/F6 不占用 F5 反射采集超时，采集延迟也从触发后开始。Python 启动流程最多等待首次触发 300 秒（另加配置的采集延迟）；收到 F5 采集进度后按照 DLL 发布的 `capture_timeout_seconds` 重新计算采集超时，并留出 120 秒写出结果的余量。
 
 首次 F5 保存反射快照到采集根目录，后续按键保存到 `sdk_snapshot_1/`、`sdk_snapshot_2/`…，原始成功快照不被覆盖。采集中重复按键会被忽略，长按只触发一次。`sdk_hotkey_state.json` 记录监听状态、运行次数、最近输出与成功状态；首次失败后保留 `dump_state.failed_N.json`，可在同一会话再次按 F5 重试。
 
+F6 首次采集也使用根目录；之后输出到独立的 `sdk_snapshot_N/`。`sdk_live_state.json` 记录 F6 运行、完成、失败或停止状态。该模式不使用 `sdk_timeout_seconds`，也放开对象槽位、字段链和网络图遍历的数量/字节/深度预算；反射格式本身的整型表示范围、读取校验及系统可用内存仍然适用。停止后状态标为 `cancelled`，不将部分结果标记为成功。
+
+`network_runtime` 在遍历期间约每秒报告已读节点、待处理节点、遍历字节和证据字节。`dump_state.json` 中的 `network_scan_progress` 保存最后一份统计。首次 F6 取消时另存 `dump_state.cancelled_N.json`，后续采集可从相应的 `sdk_snapshot_N/dump_state.json` 查看诊断。
+
 标准 profile 的 F5 成功快照由日志终端自动启动的独立 Python 生成器转换为 C++ SDK 正文，固定写到 **`G:\EbonCore-Dumper\out\sdk\CppSDK`**（`sdk_output` 可配置）。其中包含 `SDK.hpp`、`Types.hpp`、`Packages/*.hpp`、`Runtime.cpp` 等真实代码文件。生成成功后才替换目标目录，上一份保留为同级 `CppSDK.previous_<时间>_<ID>`；`sdk_body_state.json` 记录正文生成结果。该流程不依赖注入启动脚本继续运行，`--no-sdk` 不关闭终端 F5 的独立正文生成器。
+日志先报告 `reflection written`，固定目录发布完成后再报告 `C++ SDK published`。
 默认 `inject-and-dump` 在 F5 模式下等待这个独立生成器的结果，不再额外生成一份 `cpp_injected_*`。显式传入 `--sdk-out` 时仍按指定目录执行生成；`sdk_hotkey=0` 的自动采集保留原有生成路径。
 
 F5 使用独立的 `sdk_timeout_seconds=600` 采集预算。每个类型读取前刷新元数据缓存，读取后复核类型头；已销毁、已替换、属性不完整以及依赖未验证基类的类型被剔除，具体路径记录在快照与正文清单的 `excluded_types` 中。默认最多允许 5% 的类型被剔除，超限或全局布局失败仍报告失败。普通自动采集和资源导出继续使用各自的校验流程。
@@ -375,7 +380,26 @@ EbonCore-Dumper/
 
 ## 版本绑定
 
-`profiles/nte-ue5.ini` 绑定 `HTGame.exe` 的 SHA-256（`exe_sha256`），并给出 NamePool、对象数组与 FProperty/FField 的偏移；RVA 置 `0` 时走有预算和超时的自动发现，找不到唯一候选即写入失败状态。客户端更新后必须重新确认哈希与布局，未知版本不会猜测调用入口。`profiles/nte-sdk-runtime.json` 记录 `ProcessEvent` 入口的虚表项与反汇编特征，`tools/verify_sdk_runtime.py` 可离线复现该核对。
+`profiles/nte-ue5.ini` 绑定 `HTGame.exe` 的 SHA-256（`exe_sha256`），并给出 NamePool、对象数组与 FProperty/FField 的偏移；RVA 置 `0` 时走自动发现，找不到唯一候选即写入失败状态。F5 有预算和超时，F6 保持可取消的不限时采集。客户端更新后必须重新确认哈希与布局，未知版本不会猜测调用入口。`profiles/nte-sdk-runtime.json` 记录当前版本 `ProcessEvent` 入口的虚表项与代码证据；SDK 生成器仅在模块指纹匹配时采用它，`tools/verify_sdk_runtime.py` 可离线复现该核对。
+
+### 客户端版本更新
+
+2026-11-28 安装文件 SHA-256 为 `c3d9eecfb1854cb22e83c05ac592786123a06a573e3b73eea6f3a4dbc7bd0ff3`。五份 `nte-ue5*.ini` 已切换到该文件指纹。首先将旧 RVA 清零重新发现，再以 105,830 个实机对象和 193,716 个属性验证布局，确认名称池 `0x102aae00`、对象数组 `0x1038ef70`，已写回配置。配置的入口每次采集仍须通过 UObject/Class 样本校验；文件指纹相符本身不代表布局通过。
+
+新版 `ProcessEvent` 已以实际根对象虚表及代码证据验证为第 76 项、RVA `0x18d4f80`；`nte-sdk-runtime.json` 采用新哈希，SDK 已恢复该版本绑定。NetworkVersion getter/Hello 为 `0x1641700` / `0x60a77b0`，实机签名和 RIP 目标校验通过，本次缓存尚未初始化，值保持未知。F8 专用 RPC 采样和角色主动装载入口仍未重新确认，保持关闭；其他功能按原有开关及各自状态文件验收。
+
+下次更新可先生成一份独立配置，再检查差异：
+
+```powershell
+python tools/ebon_cli.py prepare-profile-update `
+  --exe 'C:/Program Files/Neverness To Everness/Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe' `
+  --profile profiles/nte-ue5.ini `
+  --out profiles/nte-ue5-next.ini
+```
+
+此命令只读 EXE，确认模块名称和 x64 PE32+ 头，计算完整文件指纹；保留布局模板、输出目录和热键设置，清除所有旧 RVA、虚表项、函数前缀及依赖它们的开关。原配置不变，新配置明确标记 `runtime_validation_required`。同一指纹无需重复更新。
+
+采集器将文件校验结果独立写入 `module_validation.json`，包含配置路径、模块路径及预期/实际 SHA-256。指纹不符时仍停止采集，日志会给出两份指纹；通过后仍须等待 `dump_state.json` 的 `success`、`layout_verified` 和 `property_layout_verified`。
 
 ## 已知边界
 
