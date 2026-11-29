@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -349,7 +349,15 @@ struct EnumValue { std::string_view Name; std::int64_t Value; };
     }
 
     destination.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".ebon-sdk-", dir=destination))
+    for _ in range(128):
+        staging = destination / f".ebon-sdk-{uuid.uuid4().hex[:12]}"
+        try:
+            os.mkdir(staging)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise CodegenError("Could not allocate unique SDK staging directory")
     try:
         (staging / "Types").mkdir()
         (staging / "SDKCore.hpp").write_text(core, encoding="utf-8", newline="\n")

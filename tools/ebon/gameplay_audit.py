@@ -101,6 +101,7 @@ def audit_gameplay_captures(captures: list[Path], *, include_network=True) -> di
         objects = {}
         references = []
         battle_path = capture / "feature_exports" / "battle_resources.jsonl"
+        manifest_path = capture / "resource_manifest.jsonl"
         inventory_source = "battle_resources.jsonl"
         if battle_path.is_file():
             inventory = _rows(battle_path)
@@ -110,13 +111,26 @@ def audit_gameplay_captures(captures: list[Path], *, include_network=True) -> di
             inventory_source = "resource_manifest.jsonl_fallback"
             inventory = (dict(row, body_file=row["file"],
                               status="captured" if row.get("unresolved") == 0 else "partial")
-                         for row in _rows(capture / "resource_manifest.jsonl"))
+                         for row in _rows(manifest_path))
         for row in inventory:
             if row.get("kind") == "asset_reference":
                 references.append(row)
             elif isinstance(row.get("object"), str):
                 objects[row["object"]] = row
-        if not battle_path.is_file() and (capture / "references.jsonl").is_file():
+        if battle_path.is_file() and manifest_path.is_file():
+            added_from_manifest = False
+            for row in _rows(manifest_path):
+                name = row.get("object")
+                if not isinstance(name, str):
+                    continue
+                existing = objects.get(name)
+                if existing is None or not existing.get("body_file"):
+                    objects[name] = dict(row, body_file=row["file"],
+                                         status="captured" if row.get("unresolved") == 0 else "partial")
+                    added_from_manifest = True
+            if added_from_manifest:
+                inventory_source = "battle_resources.jsonl+resource_manifest.jsonl"
+        if (not battle_path.is_file() or inventory_source == "battle_resources.jsonl+resource_manifest.jsonl") and (capture / "references.jsonl").is_file():
             references.extend(_rows(capture / "references.jsonl"))
         bodies = [_body(capture, row) for row in objects.values() if row.get("body_file")]
         configurations.extend(bodies)

@@ -177,6 +177,53 @@ public:
     std::vector<Region> regions(const Module& module)const override {return source_.regions(module);}
     bool executable(std::uint64_t address)const override {return source_.executable(address);}
 };
+// Direct-mapped 4 KiB live page cache for resource dumps. Avoids repeating
+// VirtualQuery syscalls within a single resource while keeping copyUncached
+// direct for begin/end mutation checks.
+class PagedLiveReader final:public MemoryReader {
+    const MemoryReader& source_;
+    static constexpr std::uint64_t pageSize=4096;
+    static constexpr unsigned slotBits=12;
+    static constexpr std::size_t slotCount=std::size_t(1)<<slotBits; // 16 MiB
+    struct Slot { std::uint64_t page=0; std::array<std::uint8_t,pageSize> bytes{}; };
+    mutable std::vector<Slot> slots_;
+    static std::size_t slotIndex(std::uint64_t page){
+        return static_cast<std::size_t>(((page>>12)*11400714819323198485ull)>>(64-slotBits));
+    }
+public:
+    explicit PagedLiveReader(const MemoryReader& source):source_(source),slots_(slotCount){}
+    void reset()const {for(auto& slot:slots_)slot.page=0;}
+    void refresh()const override {reset();source_.refresh();}
+    bool copy(std::uint64_t address,void* output,std::size_t size)const override {
+        if(!output||!size||address<0x10000||address+size<address)return false;
+        if(size>pageSize)return source_.copyUncached(address,output,size);
+        auto* target=static_cast<std::uint8_t*>(output);
+        while(size){
+            const auto page=address&~(pageSize-1),offset=address-page;
+            const auto count=std::min<std::size_t>(size,(std::size_t)(pageSize-offset));
+            auto& slot=slots_[slotIndex(page)];
+            if(slot.page!=page){
+                slot.page=0;
+                if(source_.copyUncached(page,slot.bytes.data(),slot.bytes.size())){
+                    slot.page=page;
+                }else if(!source_.copyUncached(address,target,count)){
+                    return false;
+                }else{
+                    address+=count;target+=count;size-=count;
+                    continue;
+                }
+            }
+            std::memcpy(target,slot.bytes.data()+offset,count);
+            address+=count;target+=count;size-=count;
+        }
+        return true;
+    }
+    bool copyUncached(std::uint64_t address,void* output,std::size_t size)const override {
+        return source_.copyUncached(address,output,size);
+    }
+    std::vector<Region> regions(const Module& module)const override {return source_.regions(module);}
+    bool executable(std::uint64_t address)const override {return source_.executable(address);}
+};
 class ProcessReader final:public MemoryReader {
     HANDLE process_=nullptr;
 public:

@@ -136,7 +136,7 @@ int wmain(int argc,wchar_t** argv) {
     if(!requestDir.empty()&&!hotkeyReady)
         ebon::console::emitRaw("F5/F6/F9 hotkeys unavailable: cannot open this console's input queue.\r\n","warn");
     else if(hotkeyReady)
-        ebon::console::emitRaw("F5: Dump SDK from this window.\r\nF6: start or stop unlimited SDK capture.\r\nF9: start the AES key hunt from this window.\r\n");
+        ebon::console::emitRaw("F5: Dump SDK from this window.\r\nF6: start or stop unlimited SDK capture.\r\nF9: start the AES key hunt from this window.\r\nF10: dump loaded resources (game or this console foreground).\r\n");
     std::uint64_t offset=0;
     unsigned queued=0;
     std::uint64_t liveSdkQueued=0;

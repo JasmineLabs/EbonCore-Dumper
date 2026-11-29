@@ -369,7 +369,82 @@ public:
         cached.reset();
         if(!cached.get(pool+12,byteCursor)||byteCursor!=12345)return 13;
         if(!networkVersionSelfTest(*this))return 37;
-        std::cout<<"discovery regressions: noise filter, single discovery, batch overlap, deadline, failure state, snapshot cache and NetworkVersion evidence passed\n";
+        if(int rc=runCodeEvidenceTest();rc!=0)return rc;
+        std::cout<<"discovery regressions: noise filter, single discovery, batch overlap, deadline, failure state, snapshot cache, NetworkVersion and code evidence passed\n";
+        return 0;
+    }
+
+    int runCodeEvidenceTest(){
+        if(!ebon::isRuntimeVtableTarget("/Game/Blueprints/Share/Character/Player/BP_PlayerStateBase.Default__BP_PlayerStateBase_C","Default__BP_PlayerStateBase_C"))return 38;
+        if(!ebon::isRuntimeVtableTarget("/Script/Engine.Default__ActorChannel","Default__ActorChannel"))return 39;
+        if(!ebon::isRuntimeVtableTarget("/Script/ChatSDK.Default__WMChatSDKSubsystem","Default__WMChatSDKSubsystem"))return 40;
+        if(ebon::isRuntimeVtableTarget("/Script/Engine.Default__DummyActor","Default__DummyActor"))return 41;
+
+        ebon::Module mod{};
+        mod.base=module;
+        mod.size=0x20000;
+        ebon::Config cfg{};
+
+        const std::uint64_t vtPlayerState=0x11000;
+        for(std::size_t i=0;i<256;++i)put(vtPlayerState+i*8,std::uint64_t(0));
+        const std::uint64_t fnOpen=0x10800;
+        put(vtPlayerState+146*8,fnOpen);// +0x490 OnActorChannelOpen slot
+        const std::uint8_t openPrologue[6]={0xE8,0xFB,0x00,0x00,0x00,0xC3};// call 0x10900; ret
+        putBytes(fnOpen,openPrologue,sizeof(openPrologue));
+        const std::uint8_t calleePrologue[6]={0x48,0x89,0x5C,0x24,0x08,0xC3};
+        putBytes(0x10900,calleePrologue,sizeof(calleePrologue));
+
+        const std::uint64_t gaStruct=0x65000,gaOps=0x66000,gaOpsVt=0x12000;
+        put(gaStruct+176,std::uint32_t(0x400));
+        put(gaStruct+184,gaOps);
+        put(gaOps,gaOpsVt);
+        put(gaOps+8,std::int32_t(288));
+        put(gaOps+12,std::int32_t(8));
+        for(std::size_t i=0;i<24;++i)put(gaOpsVt+i*8,std::uint64_t(0));
+        const std::uint8_t retByte=0xC3;
+        put(gaOpsVt+1*8,std::uint64_t(0x10A00));putBytes(0x10A00,&retByte,1);
+        put(gaOpsVt+6*8,std::uint64_t(0x10A40));putBytes(0x10A40,&retByte,1);
+        put(gaOpsVt+10*8,std::uint64_t(0x10A80));putBytes(0x10A80,&retByte,1);
+        put(gaOpsVt+11*8,std::uint64_t(0x10AC0));putBytes(0x10AC0,&retByte,1);
+
+        putBytes(0x10B00,calleePrologue,sizeof(calleePrologue));
+        putBytes(0x10B40,&retByte,1);
+        putBytes(0x10B80,&retByte,1);
+
+        std::vector<ebon::CodeEvidenceVtable> vtables{
+            {"/Game/Blueprints/Share/Character/Player/BP_PlayerStateBase.Default__BP_PlayerStateBase_C",vtPlayerState,std::vector<std::uint64_t>(256,0)}
+        };
+        vtables[0].entries[146]=fnOpen;
+
+        std::vector<ebon::CodeEvidenceTypeSummary> types{
+            {"struct","GameplayAbilitySpecContainer","/Script/GameplayAbilities.GameplayAbilitySpecContainer","FastArraySerializer",gaStruct,288,std::nullopt,std::nullopt},
+            {"function","ReceivedBunch","/Script/Engine.ActorChannel.ReceivedBunch","",0x65200,std::nullopt,0x400ull,0xB00ull},
+            {"function","SendChat","/Script/ChatSDK.WMChatSDKSubsystem.SendChat","",0x65300,std::nullopt,0x400ull,0xB40ull},
+            {"function","ServerTryActivateAbility","/Script/HTGame.HTAbilitySystemComponent.ServerTryActivateAbility","",0x65400,std::nullopt,0x40ull,0xB80ull}
+        };
+
+        auto report=ebon::collectNetworkCodeEvidence(*this,cfg,mod,"deadbeef",types,vtables,[](){});
+        if(report.budgetExhausted||report.totalBytes==0)return 42;
+        if(report.vtables.size()!=1||report.vtables[0].entries.size()!=256||report.vtables[0].entries[146]!=fnOpen)return 43;
+        if(report.structOps.size()!=1||report.structOps[0].opsSize!=288||report.structOps[0].structFlags!=0x400||report.structOps[0].vtableSlots[11]!=0x10AC0)return 44;
+        if(report.functions.size()!=3||report.functions[0].category!="actor_channel"||report.functions[1].category!="gamesdk"||report.functions[2].category!="ability_system")return 45;
+
+        bool sawExecText=false,sawPlayerVt=false,sawOpsVt=false;
+        for(const auto& blk:report.blocks){
+            if(blk.address==0x10800&&blk.executable&&blk.bytes.size()==0x800)sawExecText=true;
+            if(blk.address==vtPlayerState&&!blk.executable&&blk.bytes.size()==256*8)sawPlayerVt=true;
+            if(blk.address==gaOpsVt&&!blk.executable&&blk.bytes.size()==24*8)sawOpsVt=true;
+        }
+        if(!sawExecText||!sawPlayerVt||!sawOpsVt)return 46;
+
+        const auto json=ebon::networkCodeEvidenceJson(report,mod,"deadbeef");
+        if(json.find("EbonNetworkCodeEvidence-v1")==std::string::npos||
+           json.find("Default__BP_PlayerStateBase_C")==std::string::npos||
+           json.find("\"net_delta_serialize_rva\":\"0xac0\"")==std::string::npos||
+           json.find("\"actor_channel\"")==std::string::npos||
+           json.find("\"gamesdk\"")==std::string::npos||
+           json.find("\"executable\":true")==std::string::npos||
+           json.find("\"executable\":false")==std::string::npos)return 47;
         return 0;
     }
 };

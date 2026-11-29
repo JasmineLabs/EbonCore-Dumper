@@ -40,6 +40,23 @@ class GameplayAuditTests(unittest.TestCase):
             self.assertEqual(result["captures"][0]["inventory_source"], "resource_manifest.jsonl_fallback")
             self.assertEqual(result["captures"][0]["status"], "failed")
 
+    def test_merges_non_battle_manifest_bodies_alongside_battle_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = fixture(Path(temporary))
+            extra_path = "/Game/DataTable/Character/DT_CharacterUpgradeDataTable.DT_CharacterUpgradeDataTable"
+            rows = [dict(kind="DataTable", object=extra_path), dict(row="Lv1", values={"Exp": 100})]
+            (capture / "data" / "upgrade.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            manifest_rows = [
+                {"object": "/Game/Skill/DT_Ability.DT_Ability", "class": "DataTable", "kind": "DataTable",
+                 "file": "data/ability.jsonl", "records": 1, "unresolved": 0, "categories": ["combat_ai"]},
+                {"object": extra_path, "class": "DataTable", "kind": "DataTable",
+                 "file": "data/upgrade.jsonl", "records": 1, "unresolved": 0, "categories": ["characters"]},
+            ]
+            (capture / "resource_manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in manifest_rows))
+            result = audit_gameplay_captures([capture], include_network=False)
+            self.assertEqual(result["summary"]["unique_objects_with_bodies"], 2)
+            self.assertEqual(result["captures"][0]["inventory_source"], "battle_resources.jsonl+resource_manifest.jsonl")
+
     def test_union_preserves_individual_values_and_detects_hidden_unresolved_markers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

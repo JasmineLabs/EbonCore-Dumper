@@ -27,10 +27,12 @@ struct Descriptor {
     std::int32_t size=0;
     const Type* target=nullptr;
     unsigned alignment=0,mask=0,byteOffset=0;
+    bool enumSigned=false;
 };
 
 class Dumper {
-    const MemoryReader& memory_;
+    const MemoryReader& rawMemory_;
+    PagedLiveReader memory_;
     Reflection& reflection_;
     const Config& config_;
     std::filesystem::path output_;
@@ -47,15 +49,50 @@ class Dumper {
     std::int32_t maxEntries_=0,maxString_=0;
     unsigned maxDepth_=0;
     std::size_t unresolved_=0,resources_=0,rows_=0,texts_=0;
+    std::size_t maxExtraObjects_=0,extraExported_=0;
 
     std::map<std::string,std::size_t> counts_;
     struct CapturedBody {std::string file,kind;std::size_t rows=0,issues=0;};
     struct AssetReference {std::string root,source,target,kind;};
     std::map<std::string,CapturedBody> capturedBodies_;
     std::vector<AssetReference> assetReferences_;
+    std::map<std::string,std::vector<AssetReference>> preCapturedRefs_;
     std::set<std::string> battleObjects_;
     std::string captureRoot_;
     bool captureReferences_=false;
+    bool recordPreCapturedRefs_=false;
+
+    struct PendingBodyGuard {
+        std::filesystem::path path;
+        std::ofstream* stream=nullptr;
+        bool committed=false;
+        ~PendingBodyGuard(){
+            if(!committed&&!path.empty()){
+                if(stream&&stream->is_open())stream->close();
+                std::error_code ec;
+                std::filesystem::remove(path,ec);
+            }
+        }
+    };
+    static bool isUserPtr(std::uint64_t p,std::uint64_t alignMask=7){
+        return p>=0x10000&&p<0x0000800000000000ull&&!(p&alignMask);
+    }
+    static bool plausibleCandidateText(const std::string& s){
+        for(unsigned char c:s){
+            if(c<0x20&&c!='\t'&&c!='\n'&&c!='\r')return false;
+            if(c==0x7f)return false;
+        }
+        return true;
+    }
+    template<class T> bool readLive(std::uint64_t a,std::int64_t off,T& value,bool uncached=false)const{
+        if(off<0||a+std::uint64_t(off)<a)return false;
+        return uncached?rawMemory_.getUncached(a+std::uint64_t(off),value):memory_.get(a+std::uint64_t(off),value);
+    }
+    std::string liveName(std::uint64_t a,std::int64_t off,bool uncached=false)const{
+        std::uint32_t id=0,number=0;
+        if(!readLive(a,off,id,uncached)||!readLive(a,off+reflection_.layout().nameNumber,number,uncached))return {};
+        return reflection_.resolveName(id,number);
+    }
 
     std::int64_t option(const char* key,std::int64_t fallback,std::int64_t low,std::int64_t high)const{
         const auto n=config_.number(key,fallback);
@@ -89,21 +126,26 @@ class Dumper {
             line(issues_,"{\"reason\":"+quote(reason)+",\"address\":"+quote(hex(address))+"}");
         return "{\"_unresolved\":"+quote(reason)+",\"address\":"+quote(hex(address))+",\"raw_hex\":"+raw(address,size)+"}";
     }
-    bool header(std::uint64_t address,ArrayHeader& h)const{
-        return memory_.get(address,h)&&h.num>=0&&h.capacity>=h.num&&h.capacity<=maxEntries_*16&&
-            h.num<=maxEntries_&&(!h.num||(h.data>=0x10000&&!(h.data&3)));
+    bool header(std::uint64_t address,ArrayHeader& h,bool uncached=false)const{
+        return (uncached?rawMemory_.getUncached(address,h):memory_.get(address,h))&&
+            h.num>=0&&h.capacity>=h.num&&h.capacity<=maxEntries_*16&&
+            h.num<=maxEntries_&&(!h.num||isUserPtr(h.data,3));
     }
-    bool string(std::uint64_t address,std::string& result)const{
+    bool string(std::uint64_t address,std::string& result,bool uncached=false)const{
         ArrayHeader h;
-        if(!memory_.get(address,h)||h.num<0||h.num>maxString_||h.capacity<h.num||h.capacity>maxString_*16)return false;
+        if(!(uncached?rawMemory_.getUncached(address,h):memory_.get(address,h))||
+           h.num<0||h.num>maxString_||h.capacity<h.num||h.capacity>maxString_*16)return false;
         if(!h.num){result.clear();return true;}
-        if(h.data<0x10000||(h.data&1))return false;
+        if(!isUserPtr(h.data,1))return false;
         std::wstring text(h.num,L'\0');
-        if(!memory_.copy(h.data,text.data(),text.size()*2)||text.back()!=0)return false;
+        if(!(uncached?rawMemory_.copyUncached(h.data,text.data(),text.size()*2):memory_.copy(h.data,text.data(),text.size()*2))||
+           text.back()!=0)return false;
         text.pop_back();
         if(text.find(L'\0')!=text.npos)return false;
         try{result=utf8(text);}catch(...){return false;}
-        ArrayHeader after;return memory_.get(address,after)&&h==after;
+        ArrayHeader after;
+        if(!rawMemory_.getUncached(address,after)||!(h==after)){memory_.reset();return false;}
+        return true;
     }
     bool isA(const Type* type,const std::string& base)const{
         std::set<std::string> seen;
@@ -123,9 +165,9 @@ class Dumper {
     }
     bool current(const Object& o)const{
         std::int32_t index=-1;std::uint64_t cls=0;
-        return reflection_.read(o.address,reflection_.layout().objIndex,index)&&index==o.index&&
-            reflection_.read(o.address,reflection_.layout().objClass,cls)&&cls==o.klass&&
-            reflection_.name(o.address,reflection_.layout().objName)==o.name;
+        return readLive(o.address,reflection_.layout().objIndex,index,true)&&index==o.index&&
+            readLive(o.address,reflection_.layout().objClass,cls,true)&&cls==o.klass&&
+            liveName(o.address,reflection_.layout().objName,true)==o.name;
     }
     unsigned alignment(const Descriptor& d)const{
         if(d.alignment)return d.alignment;
@@ -207,6 +249,16 @@ class Dumper {
             throw std::runtime_error("resource output path collision: "+relative.generic_string());
         return relative.generic_string();
     }
+    static bool structMatchesElementSize(const Type& target,std::int32_t elementSize){
+        if(target.kind!="struct"||!target.size||*target.size<0)return false;
+        if(*target.size==elementSize||(*target.size==0&&elementSize==1))return true;
+        if(*target.size>0&&target.alignment){
+            const auto align=*target.alignment;
+            if(align==1||align==2||align==4||align==8||align==16||align==32||align==64)
+                return ((*target.size+align-1)/align)*align==static_cast<std::uint64_t>(elementSize);
+        }
+        return false;
+    }
     Descriptor describe(std::uint64_t field){
         auto cached=descriptors_.find(field);if(cached!=descriptors_.end())return cached->second;
         Descriptor d;d.field=field;
@@ -220,7 +272,7 @@ class Dumper {
             for(auto off=extra;off<=extra+32;off+=8){
                 std::uint64_t p=0;if(!reflection_.read(field,off,p))continue;
                 auto i=types_.find(p);if(i==types_.end())continue;
-                if((d.type=="StructProperty"&&i->second->kind=="struct"&&i->second->size==d.size)||
+                if((d.type=="StructProperty"&&structMatchesElementSize(*i->second,d.size))||
                    (d.type!="StructProperty"&&i->second->kind=="enum"))candidates.insert(i->second);
             }
             if(candidates.size()==1)d.target=*candidates.begin();
@@ -241,6 +293,24 @@ class Dumper {
         }
         if(d.type=="MapProperty"){reflection_.read(field,extra,d.key);reflection_.read(field,extra+8,d.value);}
         if(d.type=="SetProperty"||d.type=="EnumProperty")reflection_.read(field,extra,d.inner);
+        if(d.type=="EnumProperty"){
+            if(d.inner){
+                std::uint64_t innerCls=0;
+                if(reflection_.read(d.inner,l.fieldClass,innerCls)){
+                    const auto innerType=reflection_.name(innerCls,l.fieldClassName);
+                    d.enumSigned=(innerType=="Int8Property"||innerType=="Int16Property"||
+                                  innerType=="IntProperty"||innerType=="Int64Property");
+                }
+            }else if(d.target&&d.size>0&&d.size<8){
+                const auto signBit=std::int64_t(1ull<<(unsigned(d.size)*8-1));
+                bool hasNeg=false,hasHighPos=false;
+                for(const auto& e:d.target->enumValues){
+                    if(e.second<0)hasNeg=true;
+                    if(e.second>=signBit)hasHighPos=true;
+                }
+                d.enumSigned=hasNeg&&!hasHighPos;
+            }
+        }
         descriptors_[field]=d;return d;
     }
     template<class T> std::string number(std::uint64_t address){
@@ -277,6 +347,22 @@ class Dumper {
             if(p.offset<0||p.element<1||p.array<1||!type.size||
                std::int64_t(p.offset)+std::int64_t(p.element)*p.array>*type.size){result+=unavailable("property outside struct",address);location_=parentLocation;continue;}
             auto d=describe(p.address);
+            if(!d.target&&!p.target.empty()){
+                auto pt=paths_.find(p.target);
+                if(pt!=paths_.end()&&((d.type=="StructProperty"&&structMatchesElementSize(*pt->second,d.size))||
+                   ((d.type=="EnumProperty"||d.type=="ByteProperty")&&pt->second->kind=="enum"))){
+                    d.target=pt->second;
+                    if(d.type=="EnumProperty"&&!d.inner&&d.size>0&&d.size<8){
+                        const auto signBit=std::int64_t(1ull<<(unsigned(d.size)*8-1));
+                        bool hasNeg=false,hasHighPos=false;
+                        for(const auto& e:d.target->enumValues){
+                            if(e.second<0)hasNeg=true;
+                            if(e.second>=signBit)hasHighPos=true;
+                        }
+                        d.enumSigned=hasNeg&&!hasHighPos;
+                    }
+                }
+            }
             if(p.array>maxEntries_){result+=unavailable("fixed array entry budget exceeded",address+p.offset);location_=parentLocation;continue;}
             if(p.array>1)result+='[';
             for(int n=0;n<p.array;++n){
@@ -295,25 +381,34 @@ class Dumper {
         result.pop_back();result+=",\"candidates\":[";
         std::uint64_t data=0;memory_.get(address,data);
         bool comma=false;std::set<std::string> seen;
-        if(data>=0x10000&&!(data&7))for(unsigned off=8;off<128;off+=8){
+        const auto addCandidate=[&](const char* label,unsigned off,const std::string& candidate){
+            if(candidate.empty()||!plausibleCandidateText(candidate)||!seen.insert(candidate).second)return;
+            if(comma)result+=',';comma=true;
+            result+="{\""+std::string(label)+"\":"+std::to_string(off)+",\"text\":"+quote(candidate)+"}";
+            bufferBudget(result);
+        };
+        if(isUserPtr(data))for(unsigned off=8;off<128;off+=8){
             std::string candidate;
-            if(string(data+off,candidate)&&!candidate.empty()&&seen.insert(candidate).second){
-                if(comma)result+=',';comma=true;
-                result+="{\"offset\":"+std::to_string(off)+",\"text\":"+quote(candidate)+"}";
-                bufferBudget(result);
-            }
-            // Some text data uses a shared FString rather than an inline one.
-            // Preserve its route as a candidate instead of guessing semantics.
+            if(string(data+off,candidate)&&!candidate.empty())addCandidate("offset",off,candidate);
+            else if(utf8String(data+off,candidate)&&!candidate.empty())addCandidate("utf8_offset",off,candidate);
+            // Some text data (e.g. StringTable-backed or shared FString) stores
+            // a pointer to the FString or to an FStringTableEntry containing it.
             std::uint64_t shared=0;
-            if(off<=48&&memory_.get(data+off,shared)&&shared>=0x10000&&!(shared&7)&&string(shared,candidate)&&
-               !candidate.empty()&&seen.insert(candidate).second){
-                if(comma)result+=',';comma=true;
-                result+="{\"pointer_offset\":"+std::to_string(off)+",\"text\":"+quote(candidate)+"}";
-                bufferBudget(result);
+            if(memory_.get(data+off,shared)&&isUserPtr(shared)){
+                for(unsigned inner=0;inner<=64;inner+=8){
+                    if(string(shared+inner,candidate)&&!candidate.empty()&&plausibleCandidateText(candidate)){
+                        addCandidate("pointer_offset",off,candidate);
+                        break;
+                    }
+                    if(utf8String(shared+inner,candidate)&&!candidate.empty()&&plausibleCandidateText(candidate)){
+                        addCandidate("utf8_pointer_offset",off,candidate);
+                        break;
+                    }
+                }
             }
         }
         result+="]}";
-        if(textValues_.is_open()){line(textValues_,"{\"source\":"+quote(location_)+",\"kind\":\"FText\",\"value\":"+result+"}");++texts_;}
+        if(textValues_.is_open()&&!seen.empty()){line(textValues_,"{\"source\":"+quote(location_)+",\"kind\":\"FText\",\"value\":"+result+"}");++texts_;}
         return result;
     }
     std::string container(std::uint64_t address,const Descriptor& d,unsigned depth){
@@ -328,7 +423,7 @@ class Dumper {
             }
             location_=parentLocation;
             ArrayHeader after;
-            if(!memory_.get(address,after)||!(h==after))return unavailable("array changed during capture",address,d.size);
+            if(!rawMemory_.getUncached(address,after)||!(h==after)){memory_.reset();return unavailable("array changed during capture",address,d.size);}
             return result+"]";
         }
         const auto key=describe(d.type=="SetProperty"?d.inner:d.key);
@@ -356,8 +451,10 @@ class Dumper {
         }
         location_=parentLocation;
         SparseView after;
-        if(!sparse(address,after)||!(view.header==after.header)||view.live!=after.live)
+        if(!sparse(address,after,true)||!(view.header==after.header)||view.live!=after.live){
+            memory_.reset();
             return unavailable("set/map changed during capture",address,d.size);
+        }
         return result+"]";
     }
     std::string value(std::uint64_t address,const Descriptor& d,unsigned depth){
@@ -374,9 +471,14 @@ class Dumper {
         if(d.type=="DoubleProperty")return number<double>(address);
         if(d.type=="ByteProperty"&&!d.target)return number<std::uint8_t>(address);
         if(d.type=="EnumProperty"||(d.type=="ByteProperty"&&d.target)){
-            std::int64_t v=0;
-            if(d.size>8||!memory_.copy(address,&v,d.size))return unavailable("invalid enum value",address,d.size);
-            if(d.type=="EnumProperty"&&d.size<8){const unsigned bits=d.size*8;v=(v^std::int64_t(1ull<<(bits-1)))-std::int64_t(1ull<<(bits-1));}
+            std::uint64_t rawVal=0;
+            if(d.size>8||!memory_.copy(address,&rawVal,d.size))return unavailable("invalid enum value",address,d.size);
+            std::int64_t v=static_cast<std::int64_t>(rawVal);
+            if(d.type=="EnumProperty"&&d.enumSigned&&d.size<8){
+                const unsigned bits=unsigned(d.size)*8;
+                const std::uint64_t mask=(1ull<<bits)-1;
+                v=static_cast<std::int64_t>(((rawVal&mask)^(1ull<<(bits-1)))-(1ull<<(bits-1)));
+            }
             std::string name;
             if(d.target)for(const auto& e:d.target->enumValues)if(e.second==v){name=e.first;break;}
             return "{\"value\":"+std::to_string(v)+",\"name\":"+(name.empty()?"null":quote(name))+"}";
@@ -387,7 +489,7 @@ class Dumper {
             return (v&d.mask)?"true":"false";
         }
         if(d.type=="NameProperty"){
-            const auto n=reflection_.name(address,0);return n.empty()?unavailable("invalid FName",address,d.size):quote(n);
+            const auto n=liveName(address,0);return n.empty()?unavailable("invalid FName",address,d.size):quote(n);
         }
         if(d.type=="StrProperty"){
             std::string s;
@@ -416,11 +518,16 @@ class Dumper {
             auto i=paths_.find("/Script/CoreUObject.SoftObjectPath");
             if(i!=paths_.end()&&i->second->size&&*i->second->size<=d.size&&!i->second->fields.empty()){
                 const auto pathAddress=address+d.size-*i->second->size;
-                const auto path=structure(pathAddress,*i->second,depth+1);
-                const auto canonical=assetPath(pathAddress,*i->second);
+                std::string path,canonical;
+                if(!softAssetPath(pathAddress,*i->second,canonical,path)){
+                    path=structure(pathAddress,*i->second,depth+1);
+                    canonical=assetPath(pathAddress,*i->second);
+                }
                 if(canonical.empty())return unavailable("soft asset path could not be decoded",pathAddress,*i->second->size);
-                line(references_,"{\"source\":"+quote(location_)+",\"kind\":\"soft_path\",\"target\":"+quote(canonical)+",\"value\":"+path+"}");
-                if(canonical!="None")assetReference(canonical,"soft_path");
+                if(canonical!="None"){
+                    line(references_,"{\"source\":"+quote(location_)+",\"kind\":\"soft_path\",\"target\":"+quote(canonical)+",\"value\":"+path+"}");
+                    assetReference(canonical,"soft_path");
+                }
                 return "{\"asset_path\":"+quote(canonical)+",\"value\":"+path+"}";
             }
         }
@@ -445,14 +552,12 @@ class Dumper {
         // Category indexes remain metadata-only. Publish independent body files
         // from the completed disk payload, never reread the moving game object.
         for(const auto& c:groups){
-            checkpoint();
             const auto categoryFile=c+"/"+file;
             std::filesystem::create_directories((output_/categoryFile).parent_path());
             std::filesystem::copy_file(output_/file,output_/categoryFile);
             bytes_+=payloadBytes;
             line(indexes_.at(c),recordFor(categoryFile,file));++counts_[c];
         }
-        checkpoint();
         ++resources_;
         capturedBodies_[object.path]={file,kind,count,issues};
         const auto now=GetTickCount64();
@@ -462,6 +567,8 @@ class Dumper {
         }
     }
     void table(const Object& o,const Type& type){
+        memory_.reset();
+        captureRoot_=o.path;
         const Property* rowProperty=nullptr;
         const Type* base=&type;
         for(unsigned n=0;base&&n<64;++n){
@@ -469,7 +576,7 @@ class Dumper {
             auto i=paths_.find(base->super);base=i==paths_.end()?nullptr:i->second;
         }
         std::uint64_t rowTypeAddress=0;
-        if(!rowProperty||!memory_.get(o.address+rowProperty->offset,rowTypeAddress)||!types_.count(rowTypeAddress)){
+        if(!rowProperty||!readLive(o.address,rowProperty->offset,rowTypeAddress)||!types_.count(rowTypeAddress)){
             unavailable("DataTable RowStruct is absent: "+o.path,o.address);return;
         }
         const auto& rowType=*types_.at(rowTypeAddress);
@@ -484,14 +591,15 @@ class Dumper {
         std::set<std::string> names;
         for(auto slot:view.live){
             checkpoint();const auto at=view.header.data+std::uint64_t(slot)*24;
-            auto name=reflection_.name(at,0);std::uint64_t data=0;unsigned char probe=0;
-            if(name.empty()||!names.insert(name).second||!memory_.get(at+8,data)||!data||!memory_.get(data,probe)){
+            auto name=liveName(at,0);std::uint64_t data=0;unsigned char probe=0;
+            if(name.empty()||!names.insert(name).second||!memory_.get(at+8,data)||!isUserPtr(data,0)||!memory_.get(data,probe)){
                 unavailable("DataTable row map entry failed validation: "+o.path,at,16);return;
             }
             rows.emplace_back(name,data);
         }
         const auto file=prepareBodyPath(o.path);
         std::ofstream out(output_/file,std::ios::binary);if(!out)throw std::runtime_error("cannot open table output");
+        PendingBodyGuard guard{output_/file,&out,false};
         const auto before=unresolved_;
         line(out,"{\"kind\":\"DataTable\",\"object\":"+quote(o.path)+",\"row_type\":"+quote(rowType.path)+",\"row_map_offset\":"+std::to_string(offset)+",\"layout\":\"validated_native_candidate\"}");
         const bool miniMapFogBlock=rowType.path=="/Script/HTGame.MiniMapFogBlockData";
@@ -502,57 +610,171 @@ class Dumper {
             ++rows_;
         }
         SparseView after;
-        if(!current(o)||!sparse(o.address+offset,after)||!(view.header==after.header)||view.live!=after.live)
+        if(!current(o)||!sparse(o.address+offset,after,true)||!(view.header==after.header)||view.live!=after.live)
             unavailable("DataTable changed during capture: "+o.path,o.address);
         out.close();if(!out)throw std::runtime_error("cannot finalize table output");
         index(o,o.path+" "+rowType.path,file,"DataTable",rows.size(),unresolved_-before);
+        guard.committed=true;
+    }
+    bool readTextKey16(std::uint64_t address,std::string& key)const{
+        struct Key {std::uint64_t ptr;std::int32_t len;std::uint32_t hash;} k{};
+        if(!memory_.get(address,k)||!isUserPtr(k.ptr,1)||k.len<1||k.len>maxString_)return false;
+        std::wstring text(std::size_t(k.len)+1,L'\0');
+        if(!memory_.copy(k.ptr,text.data(),text.size()*2))return false;
+        if(text.back()==0)text.pop_back();
+        else if(k.len>=2&&text[std::size_t(k.len)-1]==0)text.resize(std::size_t(k.len)-1);
+        else return false;
+        if(text.empty()||text.find(L'\0')!=text.npos)return false;
+        try{key=utf8(text);}catch(...){return false;}
+        return plausibleCandidateText(key);
+    }
+    bool readTextKey8(std::uint64_t address,std::string& key)const{
+        struct Key {std::uint64_t ptr;std::int32_t len;std::uint32_t hash;} k{};
+        if(!memory_.get(address,k)||!isUserPtr(k.ptr,0)||k.len<1||k.len>maxString_)return false;
+        key.assign(std::size_t(k.len)+1,'\0');
+        if(!memory_.copy(k.ptr,key.data(),key.size()))return false;
+        if(key.back()==0)key.pop_back();
+        else if(k.len>=2&&key[std::size_t(k.len)-1]==0)key.resize(std::size_t(k.len)-1);
+        else return false;
+        if(key.empty()||key.find('\0')!=key.npos)return false;
+        try{wide(key);}catch(...){return false;}
+        return plausibleCandidateText(key);
     }
     void stringTable(const Object& o){
+        memory_.reset();
+        captureRoot_=o.path;
         const auto before=unresolved_;
         std::uint64_t native=0;
         // UObject's native FStringTable shared reference follows its 40-byte base.
-        if(!memory_.get(o.address+40,native)||native<0x10000||(native&7)){
+        if(!readLive(o.address,40,native)||!isUserPtr(native)){
             unavailable("StringTable native reference unavailable: "+o.path,o.address,64);return;
         }
-        struct Candidate {unsigned offset;SparseView view;std::vector<std::pair<std::string,std::uint64_t>> entries;};
-        std::vector<Candidate> candidates;
-        for(unsigned offset=0;offset+80<=512;offset+=8){
-            checkpoint();Candidate c{offset,{},{}};
-            if(!sparse(native+offset,c.view)||c.view.live.empty())continue;
-            bool valid=true;std::set<std::string> keys;std::uint64_t keyBytes=0;
-            for(auto n:c.view.live){
-                checkpoint();
-                const auto at=c.view.header.data+std::uint64_t(n)*40;
-                std::string key;std::uint64_t entry=0;
-                if(!string(at,key)||key.empty()||!keys.insert(key).second||!memory_.get(at+16,entry)||entry<0x10000||(entry&7)){valid=false;break;}
-                keyBytes+=key.size()*2;
-                if(keyBytes>maxBytes_-bytes_)throw std::runtime_error("StringTable candidate key byte budget exceeded");
-                c.entries.emplace_back(key,entry);
+        enum class StKeyKind {FString16,FUtf8String,FTextKey16,FTextKey8,FString24,FNameKey};
+        struct StLayout {StKeyKind keyKind;unsigned entryOffset;unsigned stride;};
+        static constexpr StLayout layouts[]={
+            {StKeyKind::FString16,16,40},{StKeyKind::FTextKey16,16,40},
+            {StKeyKind::FUtf8String,16,40},{StKeyKind::FTextKey8,16,40},
+            {StKeyKind::FString24,24,48},{StKeyKind::FString16,16,32},
+            {StKeyKind::FTextKey16,16,32},{StKeyKind::FNameKey,8,32},
+        };
+        enum class StValueKind {Direct16,Ptr16,Direct8,Ptr8};
+        struct StValueSlot {StValueKind kind;unsigned off;};
+        struct Candidate {
+            unsigned offset;
+            SparseView view;
+            std::vector<std::pair<std::string,std::uint64_t>> entries;
+            std::vector<StValueSlot> valueSlots;
+        };
+        const auto readSlotString=[&](std::uint64_t entry,const StValueSlot& slot,std::string& out)->bool{
+            if(slot.kind==StValueKind::Direct16)return string(entry+slot.off,out)&&plausibleCandidateText(out);
+            if(slot.kind==StValueKind::Direct8)return utf8String(entry+slot.off,out)&&plausibleCandidateText(out);
+            std::uint64_t p=0;
+            if(!memory_.get(entry+slot.off,p)||!isUserPtr(p))return false;
+            return slot.kind==StValueKind::Ptr16
+                ?(string(p,out)&&plausibleCandidateText(out))
+                :(utf8String(p,out)&&plausibleCandidateText(out));
+        };
+        const auto findValueSlots=[&](const std::vector<std::pair<std::string,std::uint64_t>>& entries){
+            std::vector<StValueSlot> utf16Slots,utf8Slots;
+            for(unsigned off=0;off+8<=128;off+=8){
+                if(off+16<=128){
+                    bool valid16=true;std::size_t nonempty16=0;
+                    for(const auto& entry:entries){checkpoint();std::string s;if(!string(entry.second+off,s)||!plausibleCandidateText(s)){valid16=false;break;}if(!s.empty())++nonempty16;}
+                    if(valid16&&nonempty16)utf16Slots.push_back({StValueKind::Direct16,off});
+                }
+                bool validPtr16=true;std::size_t nonemptyPtr16=0;
+                for(const auto& entry:entries){
+                    checkpoint();std::uint64_t p=0;std::string s;
+                    if(!memory_.get(entry.second+off,p)||!isUserPtr(p)||!string(p,s)||!plausibleCandidateText(s)){validPtr16=false;break;}
+                    if(!s.empty())++nonemptyPtr16;
+                }
+                if(validPtr16&&nonemptyPtr16)utf16Slots.push_back({StValueKind::Ptr16,off});
             }
-            if(valid)candidates.push_back(std::move(c));
+            if(!utf16Slots.empty())return utf16Slots;
+            for(unsigned off=0;off+8<=128;off+=8){
+                if(off+16<=128){
+                    bool valid8=true;std::size_t nonempty8=0;
+                    for(const auto& entry:entries){checkpoint();std::string s;if(!utf8String(entry.second+off,s)||!plausibleCandidateText(s)){valid8=false;break;}if(!s.empty())++nonempty8;}
+                    if(valid8&&nonempty8)utf8Slots.push_back({StValueKind::Direct8,off});
+                }
+                bool validPtr8=true;std::size_t nonemptyPtr8=0;
+                for(const auto& entry:entries){
+                    checkpoint();std::uint64_t p=0;std::string s;
+                    if(!memory_.get(entry.second+off,p)||!isUserPtr(p)||!utf8String(p,s)||!plausibleCandidateText(s)){validPtr8=false;break;}
+                    if(!s.empty())++nonemptyPtr8;
+                }
+                if(validPtr8&&nonemptyPtr8)utf8Slots.push_back({StValueKind::Ptr8,off});
+            }
+            return utf8Slots;
+        };
+        std::vector<Candidate> candidates;
+        bool hasEmptySparse=false;
+        for(unsigned offset=0;offset+80<=512;offset+=8){
+            checkpoint();SparseView view;
+            if(!sparse(native+offset,view,false))continue;
+            if(view.live.empty()){hasEmptySparse=true;continue;}
+            for(const auto& layout:layouts){
+                Candidate c{offset,view,{},{}};
+                bool valid=true;std::set<std::string> keys;std::uint64_t keyBytes=0;
+                for(auto n:view.live){
+                    checkpoint();
+                    const auto at=view.header.data+std::uint64_t(n)*layout.stride;
+                    std::string key;std::uint64_t entry=0;
+                    bool ok=false;
+                    if(layout.keyKind==StKeyKind::FString16||layout.keyKind==StKeyKind::FString24)
+                        ok=string(at,key)&&plausibleCandidateText(key);
+                    else if(layout.keyKind==StKeyKind::FUtf8String)
+                        ok=utf8String(at,key)&&plausibleCandidateText(key);
+                    else if(layout.keyKind==StKeyKind::FTextKey16)
+                        ok=readTextKey16(at,key);
+                    else if(layout.keyKind==StKeyKind::FTextKey8)
+                        ok=readTextKey8(at,key);
+                    else if(layout.keyKind==StKeyKind::FNameKey){
+                        key=liveName(at,0);
+                        ok=!key.empty()&&key!="None";
+                    }
+                    if(!ok||key.empty()||!keys.insert(key).second||
+                       !memory_.get(at+layout.entryOffset,entry)||!isUserPtr(entry)){valid=false;break;}
+                    keyBytes+=key.size()*2;
+                    if(keyBytes>maxBytes_-bytes_)throw std::runtime_error("StringTable candidate key byte budget exceeded");
+                    c.entries.emplace_back(std::move(key),entry);
+                }
+                if(!valid)continue;
+                c.valueSlots=findValueSlots(c.entries);
+                if(c.valueSlots.empty())continue;
+                candidates.push_back(std::move(c));
+                break;
+            }
         }
-        if(candidates.size()!=1){unavailable("StringTable requires unique validated key map: "+o.path,native);return;}
+        if(candidates.size()!=1){
+            unavailable(candidates.empty()&&hasEmptySparse
+                ?("StringTable has no live entries or unverified key map: "+o.path)
+                :("StringTable requires unique validated key map: "+o.path),native);
+            return;
+        }
         const auto& c=candidates.front();
-        std::vector<unsigned> sourceOffsets;
-        for(unsigned off=0;off+16<=128;off+=8){
-            bool valid=true;std::size_t nonempty=0;
-            for(const auto& entry:c.entries){checkpoint();std::string s;if(!string(entry.second+off,s)){valid=false;break;}if(!s.empty())++nonempty;}
-            if(valid&&nonempty)sourceOffsets.push_back(off);
-        }
         const auto file=prepareBodyPath(o.path);
         std::ofstream out(output_/file,std::ios::binary);if(!out)throw std::runtime_error("cannot open text output");
+        PendingBodyGuard guard{output_/file,&out,false};
         line(out,"{\"kind\":\"StringTable\",\"object\":"+quote(o.path)+",\"layout\":\"inferred_candidates\",\"map_offset\":"+std::to_string(c.offset)+",\"translations_verified\":false}");
         for(const auto& entry:c.entries){
             std::string values="[";
-            for(auto off:sourceOffsets){std::string s;if(!string(entry.second+off,s))continue;if(values.size()>1)values+=',';values+="{\"offset\":"+std::to_string(off)+",\"text\":"+quote(s)+"}";bufferBudget(values);}
+            for(const auto& slot:c.valueSlots){
+                std::string s;if(!readSlotString(entry.second,slot,s))continue;
+                if(values.size()>1)values+=',';
+                const char* label=(slot.kind==StValueKind::Direct16||slot.kind==StValueKind::Direct8)?"offset":"pointer_offset";
+                values+="{\""+std::string(label)+"\":"+std::to_string(slot.off)+",\"text\":"+quote(s)+"}";
+                bufferBudget(values);
+            }
             line(out,"{\"key\":"+quote(entry.first)+",\"source_candidates\":"+values+"]}");++texts_;
         }
         unavailable("StringTable native source/display semantics require runtime confirmation: "+o.path,native);
         SparseView after;
-        if(!current(o)||!sparse(native+c.offset,after)||!(c.view.header==after.header)||c.view.live!=after.live)
+        if(!current(o)||!sparse(native+c.offset,after,true)||!(c.view.header==after.header)||c.view.live!=after.live)
             unavailable("StringTable changed during capture: "+o.path,o.address);
         out.close();if(!out)throw std::runtime_error("cannot finalize text output");
         index(o,"localization "+o.path,file,"StringTable",c.entries.size(),unresolved_-before);
+        guard.committed=true;
     }
     std::string extraKind(const Object& o,const Type& type)const{
         // Type definitions themselves are metadata, not instances to serialize.
@@ -577,22 +799,25 @@ class Dumper {
         return {};
     }
     void objectValues(const Object& o,const Type& type,const std::string& kind){
+        memory_.reset();
         if(!current(o)){unavailable("stale resource object: "+o.path,o.address);return;}
         const auto before=unresolved_;const auto file=prepareBodyPath(o.path);
+        captureRoot_=o.path;
         location_=o.path;
-        std::uint64_t outer=0;reflection_.read(o.address,reflection_.layout().objOuter,outer);
+        std::uint64_t outer=0;readLive(o.address,reflection_.layout().objOuter,outer);
         auto parent=objects_.find(outer);
         const auto outerPath=parent!=objects_.end()&&current(*parent->second)?quote(parent->second->path):"null";
         std::ofstream out(output_/file,std::ios::binary);if(!out)throw std::runtime_error("cannot open object output: "+(output_/file).u8string());
+        PendingBodyGuard guard{output_/file,&out,false};
         if(kind=="CurveTableMetadata")unavailable("CurveTable native curve rows are not decoded: "+o.path,o.address);
         line(out,"{\"kind\":"+quote(kind)+",\"object\":"+quote(o.path)+",\"class\":"+quote(type.path)+
             ",\"outer\":"+outerPath+",\"is_default\":"+(o.name.rfind("Default__",0)==0?"true":"false")+
             ",\"coverage\":\"loaded_reflected_values_only\",\"values\":"+structure(o.address,type,0)+"}");
         if(!current(o))unavailable("resource object changed during capture: "+o.path,o.address);
-        std::string identity=o.path+" "+type.path+" "+kind;
-        for(const auto& p:type.fields)identity+=" "+p.name;
+        const std::string identity=o.path+" "+type.path;
         out.close();if(!out)throw std::runtime_error("cannot finalize object output");
         index(o,identity,file,kind,1,unresolved_-before);
+        guard.committed=true;
     }
     // Targeted capture helpers are defined here, using the same validated
     // value decoder and budgets as ordinary resource bodies.
@@ -638,31 +863,37 @@ class Dumper {
             ",\"bytes\":"+std::to_string(bytes_)+",\"categories\":"+categoriesJson+"},\"error\":"+(error.empty()?"null":quote(error))+
             ",\"category_payloads\":\"separate_files\",\"file_paths\":\"relative_to_capture_root\",\"body_naming\":\"object_path\",\"coverage\":\"loaded tables, assets, world/level/actor/component reflected values, game class defaults and text candidates; unloaded cells, cooked map reconstruction, script VM contents and complete translations are not established\"}\n");
     }
+    ULONGLONG timeoutMs_=0;
 public:
-    Dumper(const MemoryReader& memory,Reflection& reflection,const Config& config,std::filesystem::path output)
-        :memory_(memory),reflection_(reflection),config_(config),output_(std::move(output)){
+    Dumper(const MemoryReader& memory,Reflection& reflection,const Config& config,std::filesystem::path output,ULONGLONG deadlineOverride=0)
+        :rawMemory_(memory),memory_(memory),reflection_(reflection),config_(config),output_(std::move(output)){
         maxEntries_=(std::int32_t)option("resource_max_entries",100000,1,1000000);
         maxString_=(std::int32_t)option("resource_max_string",65536,1,1048576);
         maxDepth_=(unsigned)option("resource_max_depth",16,1,64);
-        maxValues_=(std::uint64_t)option("resource_max_values",2000000,1,100000000);
-        maxBytes_=(std::uint64_t)option("resource_max_output_mb",256,1,4096)*1024*1024;
-        deadline_=GetTickCount64()+(ULONGLONG)option("resource_timeout_seconds",180,1,1800)*1000;
+        maxValues_=(std::uint64_t)option("resource_max_values",50000000,1,1000000000);
+        maxBytes_=(std::uint64_t)option("resource_max_output_mb",4096,1,16384)*1024*1024;
+        maxExtraObjects_=(std::size_t)option("resource_extra_max_objects",2048,0,1000000);
+        timeoutMs_=(ULONGLONG)option("resource_timeout_seconds",180,1,1800)*1000;
+        deadline_=deadlineOverride?deadlineOverride:(GetTickCount64()+timeoutMs_);
         for(const auto& t:reflection.types){types_[t.address]=&t;paths_[t.path]=&t;}
         for(const auto& o:reflection.objects)objects_[o.address]=&o;
     }
     // UE5 default TSparseArray: array(16), inline-4 bit allocator(24),
     // NumBits/MaxBits(8), FirstFreeIndex/NumFreeIndices(8).
-    bool sparse(std::uint64_t address,SparseView& view)const{
-        view={};if(!header(address,view.header))return false;
+    bool sparse(std::uint64_t address,SparseView& view,bool uncached=true)const{
+        view={};if(!header(address,view.header,uncached))return false;
         std::int32_t bits=0,maxBits=0,free=0,first=0;
-        if(!memory_.get(address+40,bits)||!memory_.get(address+44,maxBits)||!memory_.get(address+48,first)||!memory_.get(address+52,free)||
+        const auto get32=[&](std::uint64_t at,std::int32_t& out){
+            return uncached?rawMemory_.getUncached(at,out):memory_.get(at,out);
+        };
+        if(!get32(address+40,bits)||!get32(address+44,maxBits)||!get32(address+48,first)||!get32(address+52,free)||
            bits!=view.header.num||maxBits<bits||maxBits>maxEntries_*16||free<0||free>bits||
            (free?(first<0||first>=bits):first!=-1))return false;
         if(!bits)return true;
         std::uint64_t storage=address+16;
-        if(maxBits>128&&(!memory_.get(address+32,storage)||storage<0x10000))return false;
+        if(maxBits>128&&(!(uncached?rawMemory_.getUncached(address+32,storage):memory_.get(address+32,storage))||!isUserPtr(storage,3)))return false;
         std::vector<std::uint32_t> flags((bits+31)/32);
-        if(!memory_.copy(storage,flags.data(),flags.size()*4))return false;
+        if(!(uncached?rawMemory_.copyUncached(storage,flags.data(),flags.size()*4):memory_.copy(storage,flags.data(),flags.size()*4)))return false;
         if(free&&(flags[first/32]&(1u<<(first%32))))return false;
         for(int i=0;i<bits;++i)if(flags[i/32]&(1u<<(i%32)))view.live.push_back(i);
         return view.live.size()==std::size_t(bits-free);
@@ -712,33 +943,53 @@ public:
                 captureTargets(target,category);
                 return finish();
             }
-            capturePriorities();
-            if(config_.number("resource_feature_only",0))return finish();
-            for(const auto& o:reflection_.objects){
-                if(capturedBodies_.count(o.path)||types_.count(o.address))continue;
-                checkpoint();auto i=types_.find(o.klass);if(i==types_.end())continue;
-                const auto& type=*i->second;
-                if(isA(&type,"/Script/Engine.DataTable")&&o.name.rfind("Default__",0)!=0){
-                    if(current(o))table(o,type);else unavailable("stale DataTable: "+o.path,o.address);
-                }else if(isA(&type,"/Script/Engine.StringTable")&&o.name.rfind("Default__",0)!=0){
-                    if(current(o))stringTable(o);else unavailable("stale StringTable: "+o.path,o.address);
-                }else if(isA(&type,"/Script/Engine.DataAsset")){
-                    if(!current(o)){unavailable("stale DataAsset: "+o.path,o.address);continue;}
-                    const auto before=unresolved_;const auto file=prepareBodyPath(o.path);
-                    location_=o.path;
-                    std::ofstream out(output_/file,std::ios::binary);if(!out)throw std::runtime_error("cannot open asset output");
-                    line(out,"{\"kind\":\"DataAsset\",\"object\":"+quote(o.path)+",\"class\":"+quote(type.path)+
-                        ",\"is_default\":"+(o.name.rfind("Default__",0)==0?"true":"false")+",\"values\":"+structure(o.address,type,0)+"}");
-                    if(!current(o))unavailable("DataAsset changed during capture: "+o.path,o.address);
-                    // Class field names contribute only to routing, not payload values.
-                    std::string identity=o.path+" "+type.path;
-                    for(const auto& p:type.fields)identity+=" "+p.name;
-                    out.close();if(!out)throw std::runtime_error("cannot finalize asset output");
-                    index(o,identity,file,"DataAsset",1,unresolved_-before);
+            const bool featureOnly=config_.number("resource_feature_only",0)!=0;
+            const auto exportTablesAndAssets=[&](bool priorityPass){
+                for(const auto& o:reflection_.objects){
+                    if(capturedBodies_.count(o.path)||types_.count(o.address))continue;
+                    checkpoint();auto i=types_.find(o.klass);if(i==types_.end())continue;
+                    const auto& type=*i->second;
+                    const bool isTableOrAsset=
+                        (isA(&type,"/Script/Engine.DataTable")&&o.name.rfind("Default__",0)!=0)||
+                        (isA(&type,"/Script/Engine.StringTable")&&o.name.rfind("Default__",0)!=0)||
+                        isA(&type,"/Script/Engine.DataAsset");
+                    if(!isTableOrAsset)continue;
+                    if(priorityPass!=priorityTableOrAsset(o,type))continue;
+                    if(isA(&type,"/Script/Engine.DataTable")&&o.name.rfind("Default__",0)!=0){
+                        if(current(o))table(o,type);else unavailable("stale DataTable: "+o.path,o.address);
+                    }else if(isA(&type,"/Script/Engine.StringTable")&&o.name.rfind("Default__",0)!=0){
+                        if(current(o))stringTable(o);else unavailable("stale StringTable: "+o.path,o.address);
+                    }else if(isA(&type,"/Script/Engine.DataAsset")){
+                        memory_.reset();
+                        if(!current(o)){unavailable("stale DataAsset: "+o.path,o.address);continue;}
+                        const auto before=unresolved_;const auto file=prepareBodyPath(o.path);
+                        captureRoot_=o.path;
+                        location_=o.path;
+                        std::ofstream out(output_/file,std::ios::binary);if(!out)throw std::runtime_error("cannot open asset output");
+                        PendingBodyGuard guard{output_/file,&out,false};
+                        line(out,"{\"kind\":\"DataAsset\",\"object\":"+quote(o.path)+",\"class\":"+quote(type.path)+
+                            ",\"is_default\":"+(o.name.rfind("Default__",0)==0?"true":"false")+",\"values\":"+structure(o.address,type,0)+"}");
+                        if(!current(o))unavailable("DataAsset changed during capture: "+o.path,o.address);
+                        const std::string identity=o.path+" "+type.path;
+                        out.close();if(!out)throw std::runtime_error("cannot finalize asset output");
+                        index(o,identity,file,"DataAsset",1,unresolved_-before);
+                        guard.committed=true;
+                    }
                 }
+            };
+            if(featureOnly){
+                capturePriorities();
+                return finish();
             }
-            // Tables and DataAssets retain priority over potentially numerous
-            // scene objects. Each object is emitted once and shares the budget.
+            // Export priority tables/StringTables/DataAssets first, then remaining
+            // DataTables/DataAssets, then priority closures and scene objects.
+            recordPreCapturedRefs_=config_.number("resource_feature_exports",1)!=0;
+            exportTablesAndAssets(true);
+            exportTablesAndAssets(false);
+            recordPreCapturedRefs_=false;
+            capturePriorities();
+            preCapturedRefs_.clear();
+            extraExported_=0;
             for(const auto& o:reflection_.objects){
                 if(capturedBodies_.count(o.path)||types_.count(o.address))continue;
                 checkpoint();auto i=types_.find(o.klass);if(i==types_.end())continue;
@@ -746,7 +997,20 @@ public:
                 if(isA(&type,"/Script/Engine.DataTable")||isA(&type,"/Script/Engine.StringTable")||
                    isA(&type,"/Script/Engine.DataAsset"))continue;
                 const auto kind=extraKind(o,type);
-                if(!kind.empty())objectValues(o,type,kind);
+                if(kind.empty())continue;
+                const auto now=GetTickCount64();
+                const auto timeReserve=std::min<ULONGLONG>(10000,timeoutMs_/5);
+                const bool reserveReached=
+                    extraExported_>=maxExtraObjects_||
+                    (maxBytes_>0&&bytes_*100>=maxBytes_*85)||
+                    (maxValues_>0&&values_*100>=maxValues_*85)||
+                    (deadline_>now&&deadline_-now<timeReserve);
+                if(reserveReached){
+                    unavailable("extra scene object capture stopped at safety limit/budget reserve",o.address);
+                    break;
+                }
+                objectValues(o,type,kind);
+                ++extraExported_;
             }
             return finish();
         }catch(const std::exception& e){state("failed",e.what());return false;}

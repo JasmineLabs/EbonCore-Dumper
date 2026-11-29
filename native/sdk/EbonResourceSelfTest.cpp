@@ -326,7 +326,7 @@ public:
             put(seed[n].address+88,std::int32_t(16));
         }
         std::uint64_t fieldClass=0x50000;
-        for(const auto* type:{"IntProperty","BoolProperty","StrProperty","ArrayProperty","StructProperty","MapProperty","NameProperty","TextProperty","ObjectProperty","DoubleProperty","SoftObjectProperty","SoftClassProperty","Utf8StrProperty"}){
+        for(const auto* type:{"IntProperty","BoolProperty","StrProperty","ArrayProperty","StructProperty","MapProperty","NameProperty","TextProperty","ObjectProperty","DoubleProperty","SoftObjectProperty","SoftClassProperty","Utf8StrProperty","EnumProperty","ByteProperty"}){
             fieldClasses_[type]=fieldClass;fname(fieldClass,type);fieldClass+=0x100;
         }
         const auto health=std::uint64_t(0x51000);
@@ -681,6 +681,8 @@ int run(const std::filesystem::path& output) {
     const auto failed=contents(output/"budget"/"resource_state.json");
     require(failed.find("\"status\":\"failed\"")!=failed.npos&&failed.find("\"success\":false")!=failed.npos&&
              failed.find("value budget exceeded")!=failed.npos,"budget exhaustion did not record a failed state");
+    require(!std::filesystem::exists(output/"budget"/"data"/"DataTable"/"DT_CharacterFashion.jsonl"),
+            "aborted table left an uncommitted partial file in data/");
     {
         auto limited=config;limited.values["resource_max_output_mb"]="1";
         auto broad=reflection;
@@ -988,6 +990,183 @@ int run(const std::filesystem::path& output) {
         name.number=3;
         require(ebon::rpc_samples::syncResolveName(names,Fixture::pool,&layout,name)=="MiniMapFogRecord_2",
                 "replicated-property FName instance number was lost");
+    }
+    {
+        Fixture orderMemory;
+        ebon::Reflection orderReflection(orderMemory,config,{Fixture::module,0x1000,L"fixture",L"fixture"});
+        require(orderReflection.collect(),"priority ordering seed failed");
+        orderMemory.resources(orderReflection);
+        auto actorType=ebon::Type{};
+        actorType.kind="class";actorType.name="BP_NoiseActor_C";actorType.path="/Game/Props/BP_NoiseActor.BP_NoiseActor_C";
+        actorType.address=0x86000;actorType.size=64;actorType.super="/Script/Engine.Actor";
+        actorType.fields={orderMemory.property("TextHint","IntProperty",40,4),orderMemory.property("SkillTag","IntProperty",44,4)};
+        auto emptyStruct=ebon::Type{};
+        emptyStruct.kind="struct";emptyStruct.name="AnimMutables";emptyStruct.path="/Script/Test.AnimMutables";
+        emptyStruct.address=0x86200;emptyStruct.size=0;emptyStruct.alignment=1;
+        auto actorBase=ebon::Type{};
+        actorBase.kind="class";actorBase.name="Actor";actorBase.path="/Script/Engine.Actor";
+        actorBase.address=0x86400;actorBase.size=64;
+        actorBase.fields={orderMemory.property("__AnimBlueprintMutables","StructProperty",48,1)};
+        orderMemory.put(actorBase.fields[0].address+120,emptyStruct.address);
+        auto pkgType=ebon::Type{};
+        pkgType.kind="class";pkgType.name="Package";pkgType.path="/Script/CoreUObject.Package";
+        pkgType.address=0x86600;pkgType.size=40;
+        orderReflection.types.push_back(actorBase);
+        orderReflection.types.push_back(actorType);
+        orderReflection.types.push_back(emptyStruct);
+        orderReflection.types.push_back(pkgType);
+        // Place scene noise and non-exportable Package BEFORE the DataTable in objects order.
+        const auto dtObj=orderReflection.objects[0];
+        orderReflection.objects.clear();
+        const std::uint64_t pkgAddr=0xa8000,noise1=0xa8200,noise2=0xa8400;
+        orderMemory.object(pkgAddr,pkgType.address,700,"CharacterPkg");
+        orderMemory.object(noise1,actorType.address,701,"Noise1");
+        orderMemory.object(noise2,actorType.address,702,"Noise2");
+        orderMemory.put(noise1+40,std::int32_t(11));orderMemory.put(noise1+44,std::int32_t(22));
+        orderMemory.put(noise2+40,std::int32_t(33));orderMemory.put(noise2+44,std::int32_t(44));
+        orderReflection.objects.push_back({700,pkgAddr,pkgType.address,"CharacterPkg","Package","/Game/Characters/CharacterPkg"});
+        orderReflection.objects.push_back({701,noise1,actorType.address,"Noise1","BP_NoiseActor_C","/Game/Props/RuntimeActor/Zone.Noise1"});
+        orderReflection.objects.push_back({702,noise2,actorType.address,"Noise2","BP_NoiseActor_C","/Game/Props/RuntimeActor/Zone.Noise2"});
+        orderReflection.objects.push_back(dtObj);
+        auto bounded=config;bounded.values["resource_extra_max_objects"]="1";
+        const auto folder=output/"table-priority-and-routing";
+        ebon::resources::Dumper dumper(orderMemory,orderReflection,bounded,folder);
+        require(dumper.run(),"bounded extra-scene capture failed despite core DataTable");
+        const auto orderState=contents(folder/"resource_state.json");
+        require(orderState.find("\"success\":true")!=orderState.npos&&orderState.find("\"status\":\"complete_with_unresolved\"")!=orderState.npos,
+                "extra scene cap turned core capture into failed status");
+        require(std::filesystem::exists(folder/"data"/"DataTable"/"DT_CharacterFashion.jsonl"),
+                "core DataTable was starved by earlier scene objects");
+        const auto manifest=contents(folder/"resource_manifest.jsonl");
+        require(manifest.find("Noise1")!=manifest.npos&&manifest.find("Noise2")==manifest.npos,
+                "extra scene cap did not bound trailing runtime objects");
+        const auto noiseBody=contents(folder/"data"/"Props"/"RuntimeActor"/"Zone.Noise1.jsonl");
+        require(noiseBody.find("\"__AnimBlueprintMutables\":{}")!=noiseBody.npos,
+                "zero-size empty StructProperty produced unresolved error");
+        require(contents(folder/"maps"/"resources.jsonl").find("Noise1")==std::string::npos&&
+                contents(folder/"localization"/"resources.jsonl").find("Noise1")==std::string::npos&&
+                contents(folder/"characters"/"resources.jsonl").find("Noise1")==std::string::npos,
+                "RuntimeActor field names or kind caused false category copies");
+        require(contents(folder/"feature_exports"/"battle_resources.jsonl").find("CharacterPkg")==std::string::npos,
+                "non-exportable Package leaked into battle_resources.jsonl");
+    }
+    {
+        // Regression checks for MiniMap category routing, unsigned EnumProperty,
+        // SoftObjectProperty None filtering + single-value counting, UE5 FTextKey
+        // StringTable + indirect FText entry candidates, empty FText suppression
+        // in text_values.jsonl, and uncached current(o) detection over SnapshotReader.
+        const auto miniCats=ebon::resources::categories("/Game/DataTable/MiniMap/DT_LevelMiniMap.DT_LevelMiniMap");
+        require(std::find(miniCats.begin(),miniCats.end(),"maps")!=miniCats.end(),
+                "MiniMap asset was not classified under maps");
+
+        Fixture regMemory;
+        ebon::SnapshotReader snapshot(regMemory);
+        ebon::Reflection regReflection(snapshot,config,{Fixture::module,0x1000,L"fixture",L"fixture"});
+        require(regReflection.collect(),"regression seed failed");
+
+        const auto addType=[&](std::uint64_t addr,const char* kind,const char* path,int size,const char* super=""){
+            ebon::Type t;t.address=addr;t.kind=kind;t.path=path;
+            t.name=t.path.substr(t.path.rfind('.')+1);
+            if(size>=0)t.size=size;
+            t.alignment=8;t.super=super;
+            return t;
+        };
+        auto dataAsset=addType(0x87000,"class","/Script/Engine.DataAsset",40);
+        auto stClass=addType(0x87100,"class","/Script/Engine.StringTable",64,"/Script/CoreUObject.Object");
+        auto top=addType(0x87200,"struct","/Script/CoreUObject.TopLevelAssetPath",16);
+        top.fields={regMemory.property("PackageName","NameProperty",0,8),regMemory.property("AssetName","NameProperty",8,8)};
+        auto softPath=addType(0x87300,"struct","/Script/CoreUObject.SoftObjectPath",32);
+        softPath.fields={regMemory.property("AssetPath","StructProperty",0,16),regMemory.property("SubPathString","Utf8StrProperty",16,16)};
+        softPath.fields[0].target=top.path;regMemory.put(softPath.fields[0].address+120,top.address);
+        auto enumType=addType(0x87400,"enum","/Script/Test.EByteFlags",-1);
+        enumType.enumValues={{"Flag128",128}};
+        auto underlyingByte=regMemory.descriptor("ByteProperty",1);
+        auto assetType=addType(0x87500,"class","/Script/Test.RegressionAsset",184,dataAsset.path.c_str());
+        auto enumProp=regMemory.property("Flags","EnumProperty",40,1);
+        regMemory.put(enumProp.address+120,underlyingByte);
+        regMemory.put(enumProp.address+128,enumType.address);
+        auto setSoft=regMemory.property("IconSet","SoftObjectProperty",48,48);
+        auto noneSoft=regMemory.property("IconNone","SoftObjectProperty",96,48);
+        auto linkedText=regMemory.property("LinkedText","TextProperty",144,16);
+        auto emptyText=regMemory.property("EmptyText","TextProperty",160,16);
+        assetType.fields={enumProp,setSoft,noneSoft,linkedText,emptyText};
+        regReflection.types={dataAsset,stClass,top,softPath,enumType,assetType};
+
+        constexpr std::uint64_t assetAddr=0xb2000,stAddr=0xb2400,staleAddr=0xb2800;
+        regMemory.object(assetAddr,assetType.address,800,"RegAsset");
+        regMemory.object(stAddr,stClass.address,801,"ST_UE5");
+        regMemory.object(staleAddr,assetType.address,802,"StaleAsset");
+        regMemory.put(assetAddr+40,std::uint8_t(128));
+        // Set soft path + empty Utf8StrProperty at +80/+128
+        regMemory.fname(assetAddr+48+16,"/Game/UI/Icon");regMemory.fname(assetAddr+48+24,"Icon");
+        regMemory.put(assetAddr+48+32,ebon::resources::ArrayHeader{});
+        regMemory.fname(assetAddr+96+16,"None");regMemory.fname(assetAddr+96+24,"None");
+        regMemory.put(assetAddr+96+32,ebon::resources::ArrayHeader{});
+        // Linked FText -> ITextData at 0x200000 -> FStringTableEntry* at +24 -> FString at +16
+        regMemory.put(assetAddr+144,std::uint64_t(0x200000));
+        regMemory.put(std::uint64_t(0x200024),std::uint64_t(0));
+        regMemory.put(std::uint64_t(0x200018),std::uint64_t(0x200200));
+        regMemory.fstring(0x200210,L"道具标题");
+        // Empty FText -> empty singleton at 0x200400 (no non-empty candidate strings)
+        regMemory.put(assetAddr+160,std::uint64_t(0x200400));
+
+        // UE5 FTextKey StringTable: native at 0x210000, sparse map at +64, entry stride 40,
+        // FTextKey{const wchar_t* ptr, int32 len, uint32 hash}, indirect TSharedPtr<FString> at entry+16.
+        regMemory.put(stAddr+40,std::uint64_t(0x210000));
+        regMemory.sparseMap(0x210040,0x211000,2,{0,1});
+        const wchar_t k0[]=L"Key.Alpha";
+        const wchar_t k1[]=L"Key.Beta";
+        regMemory.putBytes(0x212000,k0,sizeof(k0));
+        regMemory.putBytes(0x212100,k1,sizeof(k1));
+        regMemory.put(std::uint64_t(0x211000),std::uint64_t(0x212000));
+        regMemory.put(std::uint64_t(0x211008),std::int32_t(9));
+        regMemory.put(std::uint64_t(0x21100c),std::uint32_t(0xdeadbeefu));
+        regMemory.put(std::uint64_t(0x211010),std::uint64_t(0x213000));
+        regMemory.put(std::uint64_t(0x211028),std::uint64_t(0x212100));
+        regMemory.put(std::uint64_t(0x211030),std::int32_t(8));
+        regMemory.put(std::uint64_t(0x211034),std::uint32_t(0xcafebabeu));
+        regMemory.put(std::uint64_t(0x211038),std::uint64_t(0x213100));
+        // FStringTableEntry: indirect pointer at +16 pointing to FString at 0x214000/0x214100
+        regMemory.put(std::uint64_t(0x213010),std::uint64_t(0x214000));
+        regMemory.fstring(0x214000,L"甲");
+        regMemory.put(std::uint64_t(0x213110),std::uint64_t(0x214100));
+        regMemory.fstring(0x214100,L"乙");
+
+        regReflection.objects={
+            {800,assetAddr,assetType.address,"RegAsset","RegressionAsset","/Game/UI/RegAsset.RegAsset"},
+            {801,stAddr,stClass.address,"ST_UE5","StringTable","/Game/Text/ST_UE5.ST_UE5"},
+            {802,staleAddr,assetType.address,"StaleAsset","RegressionAsset","/Game/UI/StaleAsset.StaleAsset"}
+        };
+        // Prime SnapshotReader cache with staleAddr's original header, then mutate regMemory live!
+        std::int32_t cachedIdx=0;
+        require(regReflection.read(staleAddr,regReflection.layout().objIndex,cachedIdx)&&cachedIdx==802,"snapshot prime failed");
+        regMemory.put(staleAddr+12,std::int32_t(9999));
+
+        const auto regOut=output/"regressions";
+        ebon::resources::Dumper regDumper(regMemory,regReflection,config,regOut);
+        require(regDumper.run(),"regression fixture capture failed");
+
+        const auto regBody=contents(regOut/"data"/"UI"/"RegAsset.jsonl");
+        require(regBody.find("\"Flags\":{\"value\":128,\"name\":\"Flag128\"}")!=regBody.npos,
+                "unsigned ByteProperty-backed EnumProperty was wrongly sign-extended");
+        require(regBody.find("道具标题")!=regBody.npos,
+                "indirect FText StringTableEntry candidate was missed");
+        const auto regRefs=contents(regOut/"references.jsonl");
+        require(regRefs.find("/Game/UI/Icon.Icon")!=regRefs.npos&&regRefs.find("\"target\":\"None\"")==regRefs.npos,
+                "references.jsonl did not filter None soft paths or lost valid path");
+        const auto regTexts=contents(regOut/"localization"/"text_values.jsonl");
+        require(regTexts.find("道具标题")!=regTexts.npos&&regTexts.find("EmptyText")==regTexts.npos,
+                "text_values.jsonl included empty-candidate FText or missed linked text");
+        const auto stBody=contents(regOut/"data"/"Text"/"ST_UE5.jsonl");
+        require(stBody.find("\"key\":\"Key.Alpha\"")!=stBody.npos&&stBody.find("甲")!=stBody.npos&&stBody.find("乙")!=stBody.npos,
+                "UE5 FTextKey StringTable with indirect display string failed");
+        require(!std::filesystem::exists(regOut/"data"/"UI"/"StaleAsset.jsonl")&&
+                contents(regOut/"unresolved.jsonl").find("stale DataAsset: /Game/UI/StaleAsset.StaleAsset")!=std::string::npos,
+                "current(o) read stale SnapshotReader cache instead of live memory");
+        const auto regState=contents(regOut/"resource_state.json");
+        // 5 fields on RegAsset: Flags(1), IconSet(1), IconNone(1), LinkedText(1), EmptyText(1) = 5 total values!
+        require(regState.find("\"values\":5,")!=regState.npos,
+                "SoftObjectProperty over-counted values budget");
     }
     std::cout<<"Resource self-test passed: resource values, budgets, RPC override installation, argument forwarding and sampling status\n";
     return 0;

@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -95,6 +97,17 @@ class SdkPublishTests(unittest.TestCase):
             state = json.loads((source / "sdk_body_state.json").read_text())
             self.assertEqual(state["status"], "failed")
             self.assertFalse((root / "CppSDK").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL inheritance check")
+    def test_published_directory_inherits_parent_acls_instead_of_0700(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary) / "sdk_parent"
+            os.mkdir(parent)
+            source = cpp_fixture(Path(temporary))
+            output = parent / "CppSDK"
+            publish_cpp_sdk(source, output)
+            acl = subprocess.check_output(["icacls", str(output)], text=True)
+            self.assertIn("(I)", acl)
 
 
 if __name__ == "__main__":

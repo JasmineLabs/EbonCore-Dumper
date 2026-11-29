@@ -3,6 +3,7 @@
 #include <limits>
 #include <optional>
 #include "ebon_network_runtime.hpp"
+#include "ebon_code_evidence.hpp"
 
 namespace ebon {
 class CaptureCancelled final : public std::runtime_error {
@@ -132,6 +133,8 @@ public:
     std::vector<std::string> invalidObjectSamples,fieldLayoutProbes;
     std::vector<std::string> excludedTypes;
     std::vector<std::string> runtimeVtables;
+    std::vector<CodeEvidenceVtable> runtimeVtableRecords;
+    CodeEvidenceReport codeEvidence;
     std::vector<std::string> classNetworkTables;
     std::vector<std::string> networkCacheCandidates;
     NetworkRuntimeResult runtimeNetwork;
@@ -215,12 +218,15 @@ public:
         for(int n=0;n<12;++n){std::uint16_t h=0;if(!mem_.get(block+at,h))return false;auto len=h>>l_.nameShift;if(!len||len>l_.maxNameLength)return false;auto text=entry(p,(std::uint32_t)(at/l_.nameStride));if(text.empty())return false;distinct.insert(text);++valid;at+=l_.nameHeader+len*((h&l_.nameWide)?2:1);at=(at+l_.nameStride-1)/l_.nameStride*l_.nameStride;}
         return valid==12&&distinct.size()>=10;
     }
+    std::string resolveName(std::uint32_t id,std::uint32_t number)const {
+        auto it=names_.find(id);std::string s;if(it!=names_.end())s=it->second;else{s=entry(pool_,id);if(!s.empty())names_[id]=s;}
+        if(!s.empty()&&number)s+="_"+std::to_string(number-1);return s;
+    }
     std::string name(std::uint64_t a,std::int64_t off)const {
         // FName instance numbers near INT32_MAX are used by valid engine objects.
         // An arbitrary decimal cap discarded these objects and their descendants.
         std::uint32_t id=0,number=0;if(!read(a,off,id)||!read(a,off+l_.nameNumber,number))return {};
-        auto it=names_.find(id);std::string s;if(it!=names_.end())s=it->second;else{s=entry(pool_,id);if(!s.empty())names_[id]=s;}
-        if(!s.empty()&&number)s+="_"+std::to_string(number-1);return s;
+        return resolveName(id,number);
     }
     std::string nameDiagnostic(std::uint64_t address)const {
         std::uint32_t id=0,number=0,current=0,cursor=0;
@@ -523,14 +529,27 @@ public:
         if(objects.size()<3){errors.push_back("fewer than three valid objects collected");return false;}
         inferPropertyLayout();
         runtimeVtables.clear();
-        for(const auto& object:objects)if(object.path=="/Script/CoreUObject.Default__Object"||
-            object.path=="/Script/Engine.Default__Actor"||object.path=="/Script/HottaFramework.Default__HottaPlayerState"||
-            object.path=="/Script/HTGame.Default__HTPlayerState"){
+        runtimeVtableRecords.clear();
+        for(const auto& object:objects){
+            if(!isRuntimeVtableTarget(object.path,object.name))continue;
             std::uint64_t vtable=0;
-            if(mem_.get(object.address,vtable)){
+            if(mem_.get(object.address,vtable)&&vtable>=0x10000){
+                CodeEvidenceVtable vt;
+                vt.objectPath=object.path;
+                vt.vtableAddress=vtable;
+                vt.entries.resize(256,0);
                 std::string record="{\"object\":"+quote(object.path)+",\"entries\":[";
-                for(unsigned i=0;i<96;++i){std::uint64_t fn=0;mem_.get(vtable+i*8,fn);if(i)record+=',';record+=(fn>=module_.base&&fn<module_.base+module_.size)?quote(hex(fn-module_.base)):"null";}
-                runtimeVtables.push_back(record+"]}");
+                for(unsigned i=0;i<256;++i){
+                    std::uint64_t fn=0;
+                    if(!mem_.get(vtable+i*8,fn))fn=0;
+                    const bool inMod=fn>=module_.base&&fn<module_.base+module_.size;
+                    vt.entries[i]=inMod?fn:0;
+                    if(i)record+=',';
+                    record+=inMod?quote(hex(fn-module_.base)):"null";
+                }
+                record+="],\"vtable_address\":"+quote(hex(vtable))+"}";
+                runtimeVtables.push_back(std::move(record));
+                runtimeVtableRecords.push_back(std::move(vt));
             }
         }
         LivePageReader liveMem(mem_);
@@ -645,6 +664,7 @@ public:
         if(includeNetwork&&config_.number("collect_network",1)!=0){
             collectClassNetworkTables();
             collectRuntimeNetworkCaches();
+            collectNetworkCodeEvidence();
         }
         propertyLayoutVerified_=propertyCount>0;
         if(!propertyCount)unresolved.push_back("no FProperty metadata was recovered");
@@ -944,6 +964,28 @@ public:
         runtimeNetwork=decoder.scan(roots,module_,(unsigned)scanMs,allObjects,rootSizes,limits,reportNetworkProgress);
         networkCacheCandidates=runtimeNetwork.caches;
     }
+    void collectNetworkCodeEvidence() {
+        std::vector<CodeEvidenceTypeSummary> summary;
+        summary.reserve(types.size());
+        for(const auto& t:types){
+            summary.push_back({t.kind,t.name,t.path,t.super,t.address,t.size,t.flags,t.nativeRva});
+        }
+        const std::function<void()> check=[&](){checkDeadline();};
+        codeEvidence=ebon::collectNetworkCodeEvidence(mem_,config_,module_,moduleSha256,summary,runtimeVtableRecords,check);
+        std::map<std::uint64_t,std::uint64_t> existing;
+        for(const auto& blk:runtimeNetwork.blocks){
+            if(!blk.second.empty())existing[blk.first]=blk.first+blk.second.size();
+        }
+        for(const auto& blk:codeEvidence.blocks){
+            if(blk.bytes.empty())continue;
+            const auto start=blk.address,end=start+blk.bytes.size();
+            auto it=existing.upper_bound(start);
+            if(it!=existing.begin()&&std::prev(it)->second>start)continue;
+            if(it!=existing.end()&&it->first<end)continue;
+            runtimeNetwork.blocks.push_back({start,blk.bytes});
+            existing[start]=end;
+        }
+    }
     std::string networkEvidenceJson()const {
         const auto bytes=[&](std::uint64_t address,std::size_t count){
             std::vector<unsigned char> data(count);
@@ -967,7 +1009,10 @@ public:
             if(!first)out+=',';first=false;
             out+="{\"path\":"+quote(t.path)+",\"address\":"+quote(hex(t.address))+",\"bytes\":"+bytes(t.address,512)+"}";
         }
-        return out+"]}\n";
+        out+="],\"code_evidence_file\":\"network_code_evidence.json\",\"module_code_blocks\":"+std::to_string(codeEvidence.blocks.size())+
+            ",\"module_code_bytes\":"+std::to_string(codeEvidence.totalBytes)+
+            ",\"struct_ops_count\":"+std::to_string(codeEvidence.structOps.size())+"}\n";
+        return out;
     }
     void write(const std::filesystem::path& out,bool ok)const {
         std::filesystem::create_directories(out);save(out/"dump_state.json","{\"status\":\"writing\",\"success\":false}\n");
@@ -1014,6 +1059,8 @@ public:
         save(out/"network_metadata.json",networkJson());
         checkCancelled();
         save(out/"network_evidence.json",networkEvidenceJson());
+        checkCancelled();
+        save(out/"network_code_evidence.json",networkCodeEvidenceJson(codeEvidence,module_,moduleSha256));
         std::string blockIndex="{\"format\":\"EbonNetworkMemory-v1\",\"blocks\":[",memoryBytes;
         for(std::size_t i=0;i<runtimeNetwork.blocks.size();++i){
             if((i&255)==0)checkCancelled();

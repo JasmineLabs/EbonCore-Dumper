@@ -268,8 +268,10 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
                 if(!reflectionClean){
                     std::string detail="partial validated inventory after attempt "+std::to_string(attempt)+
                         ": objects="+std::to_string(current->objects.size())+" types="+std::to_string(current->types.size())+
-                        " properties="+std::to_string(current->propertyCount)+" errors="+std::to_string(current->errors.size());
+                        " properties="+std::to_string(current->propertyCount)+" errors="+std::to_string(current->errors.size())+
+                        " unresolved="+std::to_string(current->unresolved.size());
                     for(std::size_t i=0;i<std::min<std::size_t>(current->errors.size(),8);++i)detail+=" | "+current->errors[i];
+                    for(std::size_t i=0;i<std::min<std::size_t>(current->unresolved.size(),8);++i)detail+=" | "+current->unresolved[i];
                     attemptDiagnostics.push_back(detail);
                     ebon::console::log("warn","fresh reflection has transient errors; exporting with per-object validation: "+detail);
                 }
@@ -277,8 +279,10 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
             }
             std::string detail="attempt "+std::to_string(attempt)+" unusable inventory: objects="+
                 std::to_string(current->objects.size())+" types="+std::to_string(current->types.size())+
-                " properties="+std::to_string(current->propertyCount)+" errors="+std::to_string(current->errors.size());
+                " properties="+std::to_string(current->propertyCount)+" errors="+std::to_string(current->errors.size())+
+                " unresolved="+std::to_string(current->unresolved.size());
             for(std::size_t i=0;i<std::min<std::size_t>(current->errors.size(),8);++i)detail+=" | "+current->errors[i];
+            for(std::size_t i=0;i<std::min<std::size_t>(current->unresolved.size(),8);++i)detail+=" | "+current->unresolved[i];
             attemptDiagnostics.push_back(detail);
             ebon::console::log("warn","resource reflection retry: "+detail);
             current.reset();metadata.reset();
@@ -308,7 +312,7 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         ebon::console::log("info","F10 reflection saved; exporting resource bodies");
         // Keep the owned discovering state: a polling Windows reader may deny
         // DeleteFileW sharing even though it allows the normal state writes.
-        ebon::resources::Dumper dumper(memory,*current,resourceConfig,output);
+        ebon::resources::Dumper dumper(memory,*current,resourceConfig,output,deadline);
         const bool ok=dumper.run(true,[&](){
             resourcesDone=GetTickCount64();
             if(!deferredNetwork||!resourceConfig.number("collect_network",1))return;
@@ -323,6 +327,7 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
             try{
                 current->collectClassNetworkTables();
                 current->collectRuntimeNetworkCaches();
+                current->collectNetworkCodeEvidence();
                 current->writeNetwork(output/"reflection");
             }catch(const std::exception& e){networkDone=GetTickCount64();pipeline("failed",e.what());throw;}
             networkDone=GetTickCount64();

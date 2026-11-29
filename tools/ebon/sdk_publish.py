@@ -7,12 +7,30 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
+import shutil
 import time
 import uuid
 
 from .cpp_sdk import generate_cpp_sdk
 from .sdk_codegen import CodegenError
+
+
+@contextmanager
+def _staging_directory(parent: Path, prefix: str):
+    """Create a staging directory using default mode so Windows inherits parent ACLs."""
+    for _ in range(128):
+        candidate = parent / f"{prefix}{uuid.uuid4().hex[:12]}"
+        try:
+            # Avoid tempfile.TemporaryDirectory (0o700), which strips inherited ACLs on Windows Python 3.13.
+            os.mkdir(candidate)
+        except FileExistsError:
+            continue
+        try:
+            yield candidate
+        finally:
+            shutil.rmtree(candidate, ignore_errors=True)
+        return
+    raise CodegenError("Could not allocate unique SDK staging directory")
 
 
 @contextmanager
@@ -51,7 +69,7 @@ def publish_cpp_sdk(capture: Path, output: Path, **generation_options) -> dict:
     if output.exists() and not output.is_dir():
         raise CodegenError("SDK output exists as a file")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with _publish_lock(output), tempfile.TemporaryDirectory(prefix=f".{output.name}_stage_", dir=output.parent) as temporary:
+    with _publish_lock(output), _staging_directory(output.parent, f".{output.name}_stage_") as temporary:
         stage_root = Path(temporary).resolve()
         if stage_root.parent != output.parent:
             raise CodegenError("SDK staging directory escaped the output parent")

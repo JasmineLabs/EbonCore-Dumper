@@ -122,7 +122,7 @@ inline std::vector<std::string> categories(const std::string& identity) {
         });
 
     const bool maps = category_detail::anyWord(words, {"map", "maps", "level", "levels", "world", "umap", "spawn", "spawns"}) ||
-        category_detail::contains(lower, {"worldpartition", "worlddata", "levelstream", "scenecomponent", "spawnpoint", "teleport", "navigation", "navmesh", "waypoint", "persistentlevel", "runtimeactor", "runtimecomponent"});
+        category_detail::contains(lower, {"minimap", "worldpartition", "worlddata", "levelstream", "scenecomponent", "spawnpoint", "teleport", "navigation", "navmesh", "waypoint", "persistentlevel"});
     const bool scripts = scriptIdentity(identity);
     const bool economy = category_detail::anyWord(words, {"item", "items", "inventory", "reward", "rewards", "drop", "drops", "currency", "shop", "goods"}) ||
         category_detail::contains(lower, {"itemconfig", "itemdata", "reward", "droptable", "inventory", "currency", "shopgoods", "loottable"});

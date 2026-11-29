@@ -6,7 +6,7 @@ static std::string lower(std::string value){
 }
 std::optional<std::uint32_t> objectFlags(const Object& object)const{
     std::uint32_t flags=0;
-    if(!reflection_.read(object.address,reflection_.layout().objFlags,flags))return {};
+    if(!readLive(object.address,reflection_.layout().objFlags,flags))return {};
     return flags;
 }
 bool templateObject(const Object& object)const{
@@ -47,8 +47,15 @@ bool battleIdentity(const std::string& identity)const{
         if(s.find(name)!=s.npos)return true;
     return false;
 }
+bool exportableResource(const Object& object,const Type& type)const{
+    if(types_.count(object.address)||type.kind!="class")return false;
+    if(isA(&type,"/Script/Engine.DataTable")||isA(&type,"/Script/Engine.StringTable"))
+        return !templateObject(object);
+    if(isA(&type,"/Script/Engine.DataAsset"))return true;
+    return !extraKind(object,type).empty();
+}
 bool battleResource(const Object& object,const Type& type)const{
-    if(types_.count(object.address))return false;
+    if(!exportableResource(object,type))return false;
     return (object.path.rfind("/Game/",0)==0||isA(&type,"/Script/HTGame.HTPlayerCharacter")||
             isA(&type,"/Script/GameplayAbilities.AbilitySystemComponent"))&&
            battleIdentity(object.path+" "+type.path+" "+type.super);
@@ -73,7 +80,7 @@ const Object* playerOwner(const Object& object)const{
     std::set<std::uint64_t> seen;const Object* cursor=&object;
     for(unsigned depth=0;cursor&&depth<32;++depth){
         std::uint64_t address=0;
-        if(!reflection_.read(cursor->address,reflection_.layout().objOuter,address)||!seen.insert(address).second)break;
+        if(!readLive(cursor->address,reflection_.layout().objOuter,address)||!seen.insert(address).second)break;
         auto parent=objects_.find(address);if(parent==objects_.end()||!current(*parent->second))break;
         cursor=parent->second;auto type=types_.find(cursor->klass);if(type==types_.end())break;
         for(const auto* base:{"/Script/Engine.PlayerController","/Script/Engine.PlayerState","/Script/Engine.Pawn",
@@ -83,7 +90,7 @@ const Object* playerOwner(const Object& object)const{
     return nullptr;
 }
 std::string objectMeta(const Object& object,const Type& type)const{
-    std::uint64_t outer=0;const bool outerRead=reflection_.read(object.address,reflection_.layout().objOuter,outer);
+    std::uint64_t outer=0;const bool outerRead=readLive(object.address,reflection_.layout().objOuter,outer);
     auto parent=objects_.find(outer);const auto flags=objectFlags(object);const auto player=playerOwner(object);
     const auto body=capturedBodies_.find(object.path);
     return "{\"object\":"+quote(object.path)+",\"name\":"+quote(object.name)+",\"class\":"+quote(type.path)+
@@ -99,8 +106,9 @@ std::string objectMeta(const Object& object,const Type& type)const{
         ",\"status\":"+quote(body==capturedBodies_.end()?"not_exported":body->second.issues?"partial":"captured")+"}";
 }
 void assetReference(const std::string& target,const std::string& kind){
-    if(captureReferences_&&!target.empty())
-        assetReferences_.push_back({captureRoot_,location_,target,kind});
+    if(target.empty()||captureRoot_.empty())return;
+    if(captureReferences_)assetReferences_.push_back({captureRoot_,location_,target,kind});
+    else if(recordPreCapturedRefs_)preCapturedRefs_[captureRoot_].push_back({captureRoot_,location_,target,kind});
 }
 const Property* fieldNamed(const Type& type,const char* name)const{
     for(const auto& field:type.fields)if(field.name==name)return &field;
@@ -114,8 +122,8 @@ std::string assetPath(std::uint64_t address,const Type& type)const{
     const auto top=paths_.find(asset->target);if(top==paths_.end())return {};
     const auto package=fieldNamed(*top->second,"PackageName"),name=fieldNamed(*top->second,"AssetName");
     if(!package||!name||package->type!="NameProperty"||name->type!="NameProperty")return {};
-    const auto packageName=reflection_.name(address+asset->offset+package->offset,0);
-    const auto objectName=reflection_.name(address+asset->offset+name->offset,0);
+    const auto packageName=liveName(address+asset->offset+package->offset,0);
+    const auto objectName=liveName(address+asset->offset+name->offset,0);
     if(packageName=="None"&&objectName=="None")return "None";
     if(packageName.empty()||packageName[0]!='/'||objectName.empty()||objectName=="None")return {};
     std::string suffix;
@@ -124,16 +132,52 @@ std::string assetPath(std::uint64_t address,const Type& type)const{
     else return {};
     return packageName+"."+objectName+(suffix.empty()?"":":"+suffix);
 }
-bool utf8String(std::uint64_t address,std::string& result)const{
+bool softAssetPath(std::uint64_t address,const Type& type,std::string& canonical,std::string& jsonValue)const{
+    if(type.fields.size()!=2||!type.super.empty()||!type.complete)return false;
+    const auto asset=fieldNamed(type,"AssetPath"),sub=fieldNamed(type,"SubPathString");
+    if(!asset||!sub||asset->type!="StructProperty"||asset->array!=1||sub->array!=1)return false;
+    const auto top=paths_.find(asset->target);
+    if(top==paths_.end()||!top->second->complete||!top->second->super.empty()||top->second->fields.size()!=2)return false;
+    const auto package=fieldNamed(*top->second,"PackageName"),name=fieldNamed(*top->second,"AssetName");
+    if(!package||!name||package->type!="NameProperty"||name->type!="NameProperty"||package->array!=1||name->array!=1)return false;
+    const auto packageName=liveName(address+asset->offset+package->offset,0);
+    const auto objectName=liveName(address+asset->offset+name->offset,0);
+    if(packageName.empty()||objectName.empty())return false;
+    std::string suffix;
+    if(sub->type=="StrProperty"){if(!string(address+sub->offset,suffix))return false;}
+    else if(sub->type=="Utf8StrProperty"){if(!utf8String(address+sub->offset,suffix))return false;}
+    else return false;
+    if(packageName=="None"&&objectName=="None"){
+        canonical="None";
+    }else if(packageName[0]=='/'&&objectName!="None"){
+        canonical=packageName+"."+objectName+(suffix.empty()?"":":"+suffix);
+    }else{
+        return false;
+    }
+    jsonValue="{\"AssetPath\":{\"PackageName\":"+quote(packageName)+",\"AssetName\":"+quote(objectName)+
+        "},\"SubPathString\":"+quote(suffix)+"}";
+    return true;
+}
+bool utf8String(std::uint64_t address,std::string& result,bool uncached=false)const{
     ArrayHeader h;
-    if(!memory_.get(address,h)||h.num<0||h.num>maxString_||h.capacity<h.num||h.capacity>maxString_*16)return false;
+    if(!(uncached?rawMemory_.getUncached(address,h):memory_.get(address,h))||
+       h.num<0||h.num>maxString_||h.capacity<h.num||h.capacity>maxString_*16)return false;
     if(!h.num){result.clear();return true;}
-    if(h.data<0x10000)return false;
+    if(h.data<0x10000||h.data>=0x0000800000000000ull)return false;
     result.resize(h.num);
-    if(!memory_.copy(h.data,result.data(),result.size())||result.back()!=0)return false;
+    if(!(uncached?rawMemory_.copyUncached(h.data,result.data(),result.size()):memory_.copy(h.data,result.data(),result.size()))||
+       result.back()!=0)return false;
     result.pop_back();if(result.find('\0')!=result.npos)return false;
     try{wide(result);}catch(...){return false;}
-    ArrayHeader after;return memory_.get(address,after)&&h==after;
+    ArrayHeader after;
+    if(!rawMemory_.getUncached(address,after)||!(h==after)){memory_.reset();return false;}
+    return true;
+}
+bool priorityTableOrAsset(const Object& object,const Type& type)const{
+    return characterResource(object,type)||miniMapDataAsset(object,type)||miniMapDataTable(object,type)||
+        featureAsset(object,type)||featureTable(object,type)||
+        (isA(&type,"/Script/Engine.StringTable")&&!templateObject(object))||
+        (battleResource(object,type)&&(isA(&type,"/Script/Engine.DataTable")||isA(&type,"/Script/Engine.DataAsset")));
 }
 void exportObject(const Object& object){
     if(capturedBodies_.count(object.path)||types_.count(object.address))return;
@@ -199,7 +243,17 @@ void capturePriorities(){
             for(;next<queue.size();++next){
                 checkpoint();const auto object=queue[next].first;const auto depth=queue[next].second;
                 if(battleStage)battleObjects_.insert(object->path);
-                const auto before=assetReferences_.size();exportObject(*object);
+                const auto before=assetReferences_.size();
+                if(capturedBodies_.count(object->path)){
+                    auto pre=preCapturedRefs_.find(object->path);
+                    if(pre!=preCapturedRefs_.end()){
+                        assetReferences_.insert(assetReferences_.end(),
+                            std::make_move_iterator(pre->second.begin()),std::make_move_iterator(pre->second.end()));
+                        preCapturedRefs_.erase(pre);
+                    }
+                }else{
+                    exportObject(*object);
+                }
                 const auto end=assetReferences_.size();
                 for(auto i=before;i<end;++i)referenceIndices[assetReferences_[i].root].push_back(i);
                 // Keep the table as identity evidence for this request, but
@@ -326,8 +380,13 @@ void writeBattleReport(){
     // Include actual exported bodies and the exact reference graph. Generated
     // class paths are load targets; their metadata is in reflection/types.jsonl.
     for(const auto& object:reflection_.objects){
-        auto type=types_.find(object.klass);if(type==types_.end()||
-            (!battleObjects_.count(object.path)&&(!config_.text("resource_character_focus").empty()||!battleResource(object,*type->second))))continue;
+        auto type=types_.find(object.klass);if(type==types_.end())continue;
+        const bool inStage=battleObjects_.count(object.path)!=0;
+        const bool includeConfigCandidate=config_.text("resource_character_focus").empty()&&
+            battleResource(object,*type->second)&&
+            (capturedBodies_.count(object.path)||isA(type->second,"/Script/Engine.DataTable")||
+             isA(type->second,"/Script/Engine.StringTable")||isA(type->second,"/Script/Engine.DataAsset"));
+        if(!inStage&&!includeConfigCandidate)continue;
         line(battle,objectMeta(object,*type->second));
     }
     for(const auto& ref:assetReferences_)
