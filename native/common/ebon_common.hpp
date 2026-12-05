@@ -59,7 +59,9 @@ inline bool isForegroundForGame(DWORD foregroundPid,DWORD gamePid,DWORD logViewe
 }
 struct Config {
     std::map<std::string,std::string> values;
-    void load(const std::filesystem::path& path) {
+    void load(const std::filesystem::path& path,unsigned depth=0) {
+        if(depth>=8)throw std::runtime_error("profile inheritance cycle or depth exceeds 8");
+        values.clear();
         std::ifstream f(path,std::ios::binary);if(!f)throw std::runtime_error("cannot read profile: "+path.u8string());
         std::string line;int number=0;
         while(std::getline(f,line)) { ++number;if(number==1&&line.compare(0,3,"\xEF\xBB\xBF")==0)line.erase(0,3);line=trim(line);if(line.empty()||line[0]=='#'||line[0]==';'||line[0]=='[')continue;
@@ -67,6 +69,14 @@ struct Config {
             auto key=trim(line.substr(0,eq)),value=trim(line.substr(eq+1)); if(key.empty()||values.count(key))throw std::runtime_error("empty or duplicate profile key: "+key); values[key]=value;
         }
         if(f.bad())throw std::runtime_error("profile read failed");
+        const auto parent=values.find("extends");
+        if(parent!=values.end()){
+            const auto relative=std::filesystem::path(wide(parent->second));
+            if(relative.is_absolute()||relative.has_parent_path())throw std::runtime_error("extends must name a sibling profile");
+            Config base;base.load(path.parent_path()/relative,depth+1);
+            for(const auto& item:values)if(item.first!="extends")base.values[item.first]=item.second;
+            values=std::move(base.values);
+        }
     }
     std::string text(const std::string& key,const std::string& fallback="")const {auto i=values.find(key);return i==values.end()?fallback:i->second;}
     std::int64_t number(const std::string& key,std::int64_t fallback)const {
@@ -87,6 +97,26 @@ public:
     template<class T> bool get(std::uint64_t a,T& out)const {return copy(a,&out,sizeof(out));}
     template<class T> bool getUncached(std::uint64_t a,T& out)const {return copyUncached(a,&out,sizeof(out));}
 };
+inline bool moduleSectionContains(const MemoryReader& memory,const Module& module,std::uint64_t address,
+                                  std::size_t size,bool executable){
+    if(address<module.base||address-module.base>=module.size||size>module.size-(address-module.base))return false;
+    IMAGE_DOS_HEADER dos{};DWORD signature=0;IMAGE_FILE_HEADER file{};
+    if(!memory.get(module.base,dos)||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<sizeof(dos)||
+        (std::uint64_t)dos.e_lfanew+4+sizeof(file)>module.size||
+        !memory.get(module.base+dos.e_lfanew,signature)||signature!=IMAGE_NT_SIGNATURE||
+        !memory.get(module.base+dos.e_lfanew+4,file)||file.Machine!=IMAGE_FILE_MACHINE_AMD64||
+        !file.NumberOfSections||file.NumberOfSections>96)return false;
+    const auto start=(std::uint64_t)dos.e_lfanew+4+sizeof(file)+file.SizeOfOptionalHeader;
+    if(start+file.NumberOfSections*sizeof(IMAGE_SECTION_HEADER)>module.size)return false;
+    const auto rva=address-module.base;
+    for(unsigned i=0;i<file.NumberOfSections;++i){IMAGE_SECTION_HEADER section{};
+        if(!memory.get(module.base+start+i*sizeof(section),section))return false;
+        const auto extent=std::max(section.Misc.VirtualSize,section.SizeOfRawData);
+        if(rva>=section.VirtualAddress&&rva-section.VirtualAddress<extent&&size<=extent-(rva-section.VirtualAddress))
+            return (section.Characteristics&IMAGE_SCN_MEM_READ)&&bool(section.Characteristics&IMAGE_SCN_MEM_EXECUTE)==executable;
+    }
+    return false;
+}
 // Copy each metadata page once per capture pass. All reads still go through
 // the underlying reader's protection checks; cached bytes are private copies.
 class SnapshotReader final:public MemoryReader {

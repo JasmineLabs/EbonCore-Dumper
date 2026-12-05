@@ -10,7 +10,7 @@ import zlib
 
 STATUSES = {"observed_cached", "not_initialized", "unsupported_profile", "disabled",
             "profile_mismatch", "invalid_binding", "unreadable", "signature_mismatch",
-            "changed_during_read", "invalid_cache"}
+            "changed_during_read", "invalid_cache", "signature_not_found", "ambiguous_binding"}
 
 
 def ue_str_crc32(lowercase_text: str) -> int:

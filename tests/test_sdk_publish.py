@@ -35,7 +35,7 @@ class SdkPublishTests(unittest.TestCase):
             self.assertTrue((Path(state['sdk_output'])/'SDK.hpp').is_file())
             self.assertIn(("warn", f"C++ SDK candidate ready at {state['sdk_output']}. Publication directory is locked ({output})."), logs)
 
-    def test_repeated_publication_keeps_a_backup_and_updates_the_fixed_path(self):
+    def test_repeated_publication_removes_backup_and_updates_the_fixed_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = cpp_fixture(root)
@@ -45,7 +45,8 @@ class SdkPublishTests(unittest.TestCase):
             (output / "keep.txt").write_text("previous SDK")
             second = publish_cpp_sdk(source, output)
             self.assertTrue((output / "SDK.hpp").is_file())
-            self.assertEqual((Path(second["backup_directory"]) / "keep.txt").read_text(), "previous SDK")
+            self.assertIsNone(second["backup_directory"])
+            self.assertEqual(list(root.glob("CppSDK.previous_*")), [])
             self.assertFalse((output / "keep.txt").exists())
             self.assertEqual(json.loads((output / "sdk_manifest.json").read_text())["source_capture"], str(source.resolve()))
 

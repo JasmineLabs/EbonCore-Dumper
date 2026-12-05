@@ -12,11 +12,42 @@ public:
     template<class T>void put(std::uint64_t a,T value){assert(a>=base&&a+sizeof(T)<=base+bytes.size());std::memcpy(bytes.data()+a-base,&value,sizeof(T));}
     void putBytes(std::uint64_t a,const void* p,std::size_t n){assert(a>=base&&a+n<=base+bytes.size());std::memcpy(bytes.data()+a-base,p,n);}
     bool copy(std::uint64_t a,void* p,std::size_t n)const override {++copyCalls;if(!p||a<base||a+n<a||a+n>base+bytes.size()){++invalidReads;return false;}for(const auto& range:deniedRanges)if(a<range.second&&a+n>range.first){++invalidReads;return false;}std::memcpy(p,bytes.data()+a-base,n);return true;}
-    std::vector<ebon::Region> regions(const ebon::Module&)const override{++regionCalls;return {{0x10000,regionSpan,false,true}};}
+    std::vector<ebon::Region> regions(const ebon::Module&)const override{++regionCalls;return {{0x10000,regionSpan,false,true},{0x10800,0x800,true,false}};}
     bool executable(std::uint64_t p)const override{++executableCalls;return p>=0x10800&&p<0x11000;}
     static constexpr std::uint64_t module=0x10000,pool=0x10200,array=0x10300,block=0x30000,chunks=0x40000,items=0x41000,fieldClass=0x50000,field=0x51000;
     static constexpr std::uint64_t objClass=0x60000,objStruct=0x60100,objFunction=0x60200,objEnum=0x60300,objExample=0x60400,objActor=0x60500;
     int run(const std::filesystem::path& output) {
+        {
+            IMAGE_DOS_HEADER dos{};dos.e_magic=IMAGE_DOS_SIGNATURE;dos.e_lfanew=0x80;put(base,dos);
+            put(base+0x80,DWORD(IMAGE_NT_SIGNATURE));IMAGE_FILE_HEADER file{};
+            file.Machine=IMAGE_FILE_MACHINE_AMD64;file.NumberOfSections=1;put(base+0x84,file);
+            IMAGE_SECTION_HEADER section{};section.VirtualAddress=0x800;section.Misc.VirtualSize=0x800;
+            section.Characteristics=IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_EXECUTE;put(base+0x84+sizeof(file),section);
+            const unsigned char code[]={0x4d,0x8b,0xf0,0xf7,0x82,0xb0,0,0,0,0,4,0,0,0x0f,0xb7,0x87,0xb6,0,0,0,0xc3};
+            putBytes(base+0x880,code,sizeof(code));put(base+0x600+76*8,base+0x880);
+            ebon::CodeEvidenceVtable table;table.objectPath="/Script/CoreUObject.Default__Object";
+            table.vtableAddress=base+0x600;table.entries.resize(121);table.entries[76]=base+0x880;
+            const ebon::Module probe{base,0x10000,L"synthetic",L"synthetic"};
+            auto binding=ebon::discoverProcessEvent(*this,probe,{table},176,182);
+            if(!binding.verified||binding.index!=76)return 60;
+            table.entries[77]=base+0x880;
+            if(ebon::discoverProcessEvent(*this,probe,{table},176,182).status!="ambiguous_semantics")return 61;
+            // Semantic bytes buried inside an immediate are never instructions.
+            const unsigned char embedded[]={0x48,0xb8,0xf7,0x82,0xb0,0,0,0,0,4,0xc3};
+            putBytes(base+0x880,embedded,sizeof(embedded));
+            if(ebon::processEventSemantics(*this,probe,base+0x880,176,182))return 62;
+            put(base+0x880,std::uint64_t(0));
+        }
+        {
+            std::filesystem::create_directories(output);
+            ebon::save(output/"base.ini","module=HTGame.exe\nsdk_hotkey=1\n");
+            ebon::save(output/"mode.ini","extends=base.ini\nsdk_hotkey=0\n");
+            ebon::Config inherited;inherited.load(output/"mode.ini");
+            if(inherited.text("module")!="HTGame.exe"||inherited.number("sdk_hotkey",1)!=0)return 63;
+            ebon::save(output/"cycle.ini","extends=cycle.ini\n");
+            bool rejected=false;try{inherited.load(output/"cycle.ini");}catch(...){rejected=true;}
+            if(!rejected)return 64;
+        }
         bool f10Down=false;
         const auto f10DownState=std::numeric_limits<SHORT>::min();
         if(ebon::keyPressedEdge(0,f10Down)||!ebon::keyPressedEdge(1,f10Down)||
@@ -109,6 +140,24 @@ public:
         put(objActor+0x120,rpcRecords);put(objActor+0x128,std::int32_t(1));put(objActor+0x12c,std::int32_t(1));
         ebon::Reflection network(*this,networkConfig,mod);
         if(!network.collect()||network.rpcCount!=1||network.replicatedPropertyCount!=1||network.classNetworkTables.size()!=2)return 22;
+        // Unknown UFunction layout is a single explicit failure. Resource
+        // inventory can retain independently validated non-function metadata.
+        auto partialConfig=networkConfig;
+        partialConfig.values["function_flags_offset"]="-1";
+        partialConfig.values["function_params_size_offset"]="-1";
+        partialConfig.values["function_native_offset"]="-1";
+        partialConfig.values["allow_partial_function_layout"]="1";
+        ebon::Reflection partialFunctions(*this,partialConfig,mod);
+        if(partialFunctions.collect(false)||partialFunctions.functionLayoutVerified()||
+           partialFunctions.errors.size()!=1||!partialFunctions.resourceInventoryUsable(3,3,1))return 57;
+        const auto partialFunction=std::find_if(partialFunctions.types.begin(),partialFunctions.types.end(),
+            [](const auto& type){return type.kind=="function";});
+        if(partialFunction==partialFunctions.types.end()||partialFunction->complete||partialFunction->parameterSize)return 58;
+        partialConfig.values["allow_partial_function_layout"]="0";
+        ebon::Reflection requiredFunctions(*this,partialConfig,mod);
+        bool missingFunctionsStopped=false;
+        try{requiredFunctions.collect(false);}catch(const ebon::FunctionLayoutError&){missingFunctionsStopped=true;}
+        if(!missingFunctionsStopped)return 59;
         const auto networkJson=network.networkJson();
         if(networkJson.find("\"rpc_id\":17")==networkJson.npos||networkJson.find("\"rpc_response_id\":31")==networkJson.npos||
            networkJson.find("\"rep_index\":0")==networkJson.npos||networkJson.find("\"rep_notify\":\"Extra\"")==networkJson.npos||
@@ -335,7 +384,7 @@ public:
         ebon::Reflection noisy(*this,autoConfig,mod);
         if(!noisy.discover()||invalidReads>100||copyCalls>5000)return 5;
         const auto discoveryPasses=regionCalls;
-        if(!noisy.collect()||regionCalls!=discoveryPasses)return 6;
+        if(!noisy.collect(false)||regionCalls!=discoveryPasses)return 6;
         // A header can start in the last eight bytes of a batch.
         const auto crossing=module+256*1024-8;
         std::uint8_t poolHeader[24]{};copy(pool,poolHeader,sizeof(poolHeader));

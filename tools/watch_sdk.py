@@ -72,7 +72,7 @@ def publish_pending(capture: Path, output: Path, previous_run: int, log) -> int:
         write_state(capture, state)
         log("info", f"C++ SDK generation started: {source}")
         result = publish_cpp_sdk(source, output)
-        state.update(status="complete", success=True, backup_directory=result["backup_directory"],
+        state.update(status="complete", success=True, backup_directory=None,
                      sdk_output=result["sdk_output"],requested_sdk_output=str(output),
                      publication_status=result.get("publication_status","published"),
                      generated_layouts=result["manifest"]["generated_layouts"],
@@ -104,7 +104,7 @@ def main(argv=None) -> int:
     game, viewer = ProcessWatch(args.pid), ProcessWatch(args.owner_pid)
     last_run = 0
     try:
-        log("success", f"F5 C++ SDK publisher ready; output={output}")
+        log("info", f"F5 C++ SDK publisher monitor started; output={output}; publication waits for a successful validated capture")
         while True:
             last_run = publish_pending(capture, output, last_run, log)
             if not game.alive() or not viewer.alive():

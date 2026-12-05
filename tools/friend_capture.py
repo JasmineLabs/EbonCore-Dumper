@@ -30,7 +30,7 @@ def latest_capture(root: Path = ROOT / 'out' / 'reflection') -> Path:
         except (OSError, ValueError):
             continue
     if not candidates:
-        raise ValueError('No Friend v2 capture found. Start run_friend_capture.bat first.')
+        raise ValueError('No Friend v2 capture found. Start run_inject.bat friend first.')
     return max(candidates, key=lambda path: path.stat().st_mtime_ns).parent
 
 
@@ -40,7 +40,7 @@ def arm_capture(capture: Path, timeout: float = 8) -> dict:
     state = read_state(capture)
     if (state.get('sampler_revision') != REVISION or state.get('capture_scope') != 'friends'
             or state.get('installed') is not True):
-        raise ValueError('This capture has no installed Friend v2 sampler; restart with run_friend_capture.bat.')
+        raise ValueError('This capture has no installed Friend v2 sampler; restart with run_inject.bat friend.')
     if time.time() - (capture / STATE).stat().st_mtime > 15:
         raise ValueError('Sampler heartbeat is stale. The client may have exited or still be writing reflection.')
     generation = state.get('window_id')

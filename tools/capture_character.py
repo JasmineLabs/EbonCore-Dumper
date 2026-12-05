@@ -40,9 +40,12 @@ def main():
         capture = args.capture.resolve() if args.capture else ROOT / 'out/reflection' / (
             'character_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + str(os.getpid()))
         if not args.capture:
-            build = ROOT / 'build-character-loader'
+            selection = ROOT / '.work/native-build-directory.txt'
+            build = Path(selection.read_text(encoding='utf-8').strip()) if selection.is_file() else ROOT/'build'
+            reflection_root = (ROOT/'out/reflection').resolve()
+            source_capture = next((parent for parent in (source, *source.parents) if parent.parent == reflection_root), source)
             code = inject_and_dump(build / 'EbonDebugInject.exe', build / 'EbonDumper.dll', 'HTGame.exe',
-                ROOT / 'profiles/nte-ue5-character.ini', capture, None, 900, 24, None, ['--no-elevate'])
+                ROOT / 'profiles/nte-ue5-character.ini', capture, None, 900, 24, None, ['--no-elevate'], protected_captures=(source_capture,))
             if code:
                 return code
         input('Enter the local game scene, then press Enter here to load and capture the selected character: ')

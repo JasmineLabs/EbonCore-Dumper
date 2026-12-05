@@ -150,6 +150,8 @@ def _validate_dump(source: Path) -> tuple[dict[str, Any], list[dict[str, Any]], 
         raise CodegenError("dump_state.json contains errors")
     if state.get("layout_verified") is not True:
         raise CodegenError("dump_state.json does not confirm validated reflection layout")
+    if state.get("function_layout_required") and state.get("function_layout_verified") is not True:
+        raise CodegenError("dump_state.json does not confirm validated UFunction layout")
 
     types = _jsonl(source / "types.jsonl")
     objects = _jsonl(source / "objects.jsonl")

@@ -72,9 +72,38 @@ class CppSdkTests(unittest.TestCase):
         self.assertEqual(identifier('NULL'),'SDK_NULL')
         self.assertEqual(identifier('class'),'SDK_class')
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary);dump=cpp_fixture(root);profile=root/'runtime.json'
-            profile.write_text(json.dumps(dict(module_sha256='different',process_event_vtable_index=76,process_event_rva='0x1234')))
+            root=Path(temporary);dump=cpp_fixture(root);profile=root/'runtime.ini'
+            profile.write_text('format=EbonCurrentBuild-v1\nexe_sha256=different\nprocess_event_verified=1\nprocess_event_vtable_index=76\nprocess_event_rva=0x1234\n')
             with self.assertRaisesRegex(CodegenError,'SHA-256'):generate_cpp_sdk(dump,root/'sdk',profile)
+
+    def test_verified_capture_binding_precedes_cache_and_fallback_requires_vtable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dump = cpp_fixture(root)
+            state_file = dump/'dump_state.json'
+            state = json.loads(state_file.read_text())
+            entries = [None] * 121
+            entries[76] = '0x1234'
+            state.update(process_event_verified=True, process_event_vtable_index=76,
+                         process_event_rva='0x1234', runtime_vtables=[dict(
+                             object='/Script/CoreUObject.Default__Object', entries=entries)])
+            state_file.write_text(json.dumps(state))
+            cache = root/'current.ini'
+            cache.write_text('format=EbonCurrentBuild-v1\nexe_sha256=other\n')
+            result = generate_cpp_sdk(dump, root/'from-capture', cache)
+            self.assertEqual(result['process_event_vtable_index'], 76)
+            state.pop('process_event_verified')
+            state.pop('process_event_vtable_index')
+            state.pop('process_event_rva')
+            state_file.write_text(json.dumps(state))
+            cache.write_text('format=EbonCurrentBuild-v1\nexe_sha256=' + state['build']['sha256'] +
+                             '\nprocess_event_verified=1\nprocess_event_vtable_index=76\nprocess_event_rva=0x1234\n')
+            result = generate_cpp_sdk(dump, root/'from-cache', cache)
+            self.assertEqual(result['process_event_vtable_index'], 76)
+            entries[76] = '0x5678'
+            state_file.write_text(json.dumps(state))
+            with self.assertRaisesRegex(CodegenError, 'ProcessEvent'):
+                generate_cpp_sdk(dump, root/'mismatch', cache)
 
     def test_injection_workflow_waits_and_emits_cpp_declarations(self):
         from tools.ebon_cli import inject_and_dump

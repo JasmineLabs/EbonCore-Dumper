@@ -16,6 +16,7 @@ struct NetworkVersionObservation {
     std::array<unsigned char,9> hello{};
     std::array<unsigned char,8> cache{};
     std::array<unsigned char,8> cacheAfter{};
+    bool bindingVerified=false;
     std::optional<std::uint32_t> value;
     std::string json()const{
         return "{\"format\":\"EbonNetworkVersion-v1\",\"status\":"+quote(status)+
@@ -34,7 +35,7 @@ struct NetworkVersionObservation {
     }
 };
 
-inline NetworkVersionObservation observeNetworkVersion(const MemoryReader& memory,const Config& config,
+inline NetworkVersionObservation validateNetworkVersion(const MemoryReader& memory,const Config& config,
                                                        const Module& module,const std::string& digest){
     NetworkVersionObservation result;result.sha256=digest;result.module=utf8(module.name);
     result.moduleBase=module.base;result.moduleSize=module.size;
@@ -42,14 +43,14 @@ inline NetworkVersionObservation observeNetworkVersion(const MemoryReader& memor
     if(!config.number("network_version_collect",1))return fail("disabled","network version capture disabled");
     const auto getter=config.number("network_version_getter_rva",0),hello=config.number("network_version_hello_call_rva",0);
     if(getter<=0||hello<=0)return fail("unsupported_profile","profile has no verified getter/Hello binding");
-    auto expected=config.text("exe_sha256");
-    std::transform(expected.begin(),expected.end(),expected.begin(),[](unsigned char c){return (char)std::tolower(c);});
-    if(expected.size()!=64||digest!=expected)return fail("profile_mismatch","full module SHA-256 binding is required");
     result.getterRva=(std::uint64_t)getter;result.helloRva=(std::uint64_t)hello;
     const auto extent=[&](std::uint64_t rva,std::size_t size){return module.base>=0x10000&&
         module.base+module.size>=module.base&&rva<module.size&&size<=module.size-rva;};
     if(!extent(result.getterRva,result.getter.size())||!extent(result.helloRva,result.hello.size()))
         return fail("invalid_binding","code RVA outside module");
+    if(!moduleSectionContains(memory,module,module.base+result.getterRva,result.getter.size(),true)||
+       !moduleSectionContains(memory,module,module.base+result.helloRva,result.hello.size(),true))
+        return fail("invalid_binding","code is outside readable executable PE sections");
     if(!memory.executable(module.base+result.getterRva)||!memory.executable(module.base+result.helloRva)||
        !memory.copy(module.base+result.getterRva,result.getter.data(),result.getter.size())||
        !memory.copy(module.base+result.helloRva,result.hello.data(),result.hello.size()))
@@ -71,15 +72,58 @@ inline NetworkVersionObservation observeNetworkVersion(const MemoryReader& memor
        !extent((std::uint64_t)flag,result.cache.size())||((std::uint64_t)value&3))
         return fail("invalid_binding","RIP cache extents or Hello callee failed validation");
     result.flagRva=(std::uint64_t)flag;result.cacheRva=(std::uint64_t)value;
-    if(memory.executable(module.base+result.flagRva)||
+    if(!moduleSectionContains(memory,module,module.base+result.flagRva,result.cache.size(),false)||
+       memory.executable(module.base+result.flagRva)||
        !memory.copy(module.base+result.flagRva,result.cache.data(),result.cache.size())||
        !memory.copy(module.base+result.flagRva,result.cacheAfter.data(),result.cacheAfter.size()))
         return fail("unreadable","version cache is not readable non-executable data");
+    result.bindingVerified=true;
     if(result.cache!=result.cacheAfter)return fail("changed_during_read","version cache changed between observations");
     if(result.cache[0]==0)return fail("not_initialized","engine has not initialized the cached checksum; no forced evaluation");
     if(result.cache[0]!=1)return fail("invalid_cache","invalid cached checksum flag");
     std::uint32_t checksum=0;std::memcpy(&checksum,result.cache.data()+4,4);
     result.value=checksum;result.status="observed_cached";return result;
+}
+
+// Scan in overlapping bounded windows, including signatures crossing a page/window.
+inline NetworkVersionObservation observeNetworkVersion(const MemoryReader& memory,const Config& config,
+                                                       const Module& module,const std::string& digest){
+    auto cached=validateNetworkVersion(memory,config,module,digest);
+    if(cached.bindingVerified||cached.status=="disabled")return cached;
+    std::set<std::uint64_t> getters;std::vector<std::pair<std::uint64_t,std::uint64_t>> calls;
+    const auto regions=memory.regions(module);
+    for(const auto& region:regions){
+        if(!region.executable)continue;
+        const auto begin=std::max(module.base,region.address),end=std::min(module.base+module.size,region.address+region.size);
+        if(end<begin)continue;
+        for(auto at=begin;at<end;){
+            const auto size=(std::size_t)std::min<std::uint64_t>(65536,end-at);std::vector<unsigned char> bytes(size);
+            if(memory.copy(at,bytes.data(),bytes.size()))for(std::size_t i=0;i+9<=bytes.size();++i){
+                const auto* g=bytes.data()+i;
+                if(i+24<=bytes.size()&&g[0]==0x48&&g[1]==0x83&&g[2]==0xec&&g[4]==0x80&&g[5]==0x3d&&g[10]==0&&
+                   g[11]==0x74&&g[12]==0x0b&&g[13]==0x8b&&g[14]==0x05&&g[19]==0x48&&g[20]==0x83&&g[21]==0xc4&&g[22]==g[3]&&g[23]==0xc3)
+                    getters.insert(at+i-module.base);
+                if(g[0]==0xe8&&g[5]==0x89&&g[6]==0x44&&g[7]==0x24&&g[8]==0x28){
+                    std::int32_t displacement=0;std::memcpy(&displacement,g+1,4);
+                    const auto target=(std::int64_t)(at+i-module.base)+5+displacement;
+                    if(target>=0&&(std::uint64_t)target<module.size)calls.push_back({at+i-module.base,(std::uint64_t)target});
+                }
+            }
+            if(size<=23)break;at+=size-23;
+        }
+    }
+    std::map<std::pair<std::uint64_t,std::uint64_t>,NetworkVersionObservation> matches;
+    for(const auto& call:calls)if(getters.count(call.second)){
+        auto candidate=config;candidate.values["network_version_getter_rva"]=hex(call.second);
+        candidate.values["network_version_hello_call_rva"]=hex(call.first);
+        auto result=validateNetworkVersion(memory,candidate,module,digest);
+        if(result.bindingVerified)matches[{call.second,call.first}]=result;
+    }
+    if(matches.size()==1)return matches.begin()->second;
+    cached.bindingVerified=false;cached.value.reset();
+    cached.status=matches.empty()?"signature_not_found":"ambiguous_binding";
+    cached.error=matches.empty()?"no unique validated getter/Hello pair in module executable regions":"multiple validated getter/Hello pairs; no binding selected";
+    return cached;
 }
 
 // Bounded atomic publication; readers may temporarily deny Windows delete sharing.

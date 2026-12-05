@@ -115,19 +115,14 @@ class Loader {
             return p.type==kind&&p.offset==offset&&p.element==size&&p.array==1&&(!target||p.target==target);
         return false;
     }
-    static bool prefix(const MemoryReader& memory,std::uint64_t address,const std::string& bytes){
-        if(bytes.size()!=32||!memory.executable(address))return false;
-        std::array<unsigned char,16> raw{};if(!memory.copy(address,raw.data(),raw.size()))return false;
-        try{for(std::size_t i=0;i<raw.size();++i)if(raw[i]!=std::stoul(bytes.substr(i*2,2),nullptr,16))return false;}
-        catch(const std::exception&){return false;}return true;
-    }
 public:
     explicit Loader(const Config& config):layout_(config){}
     bool bind(const MemoryReader& memory,const Reflection& reflection,const Config& config,const Module& module,std::string& error){
         const auto fail=[&](const char* message){memory_=nullptr;event_=nullptr;error=message;return false;};
         memory_=nullptr;event_=nullptr;
         if(!config.number("character_load_enabled",0))return fail("character loading is disabled in this profile");
-        if(config.text("exe_sha256")!=reflection.moduleSha256)return fail("character loader build identity mismatch");
+        layout_=reflection.layout();
+        if(!reflection.processEvent.verified||layout_.functionNative<0)return fail("character loader reflection/ProcessEvent binding unverified");
         const auto make=type(reflection,"/Script/Engine.KismetSystemLibrary.MakeSoftClassPath");
         const auto load=type(reflection,"/Script/Engine.KismetSystemLibrary.LoadClassAsset_Blocking");
         const auto soft=type(reflection,"/Script/CoreUObject.SoftObjectPath");
@@ -145,17 +140,13 @@ public:
         };
         if(!object("/Script/Engine.Default__KismetSystemLibrary",receiver_)||!object(make->path,make_)||!object(load->path,load_))
             return fail("character loader function objects or Kismet CDO unavailable");
-        const auto slot=config.number("process_event_vtable_index",-1);
+        const auto slot=reflection.processEvent.index;
         if(slot<0||slot>255)return fail("character loader ProcessEvent slot is unverified");
-        slot_=static_cast<unsigned>(slot);std::uint64_t event=0,table=0;
-        try{
-            const auto entry=[&](const char* key){const auto rva=std::stoull(config.text(key),nullptr,0);
-                if(rva>=module.size)throw std::runtime_error("loader RVA outside module");return module.base+rva;};
-            makeNative_=entry("character_make_path_rva");loadNative_=entry("character_load_class_rva");event=entry("process_event_rva");
-        }catch(const std::exception&){return fail("character loader native entry configuration invalid");}
-        if(!prefix(memory,event,config.text("character_process_event_prefix"))||
-           !prefix(memory,makeNative_,config.text("character_make_path_prefix"))||
-           !prefix(memory,loadNative_,config.text("character_load_class_prefix")))return fail("character loader native code fingerprint mismatch");
+        slot_=static_cast<unsigned>(slot);std::uint64_t event=module.base+reflection.processEvent.rva,table=0;
+        if(!memory.getUncached(make_.address+layout_.functionNative,makeNative_)||
+           !memory.getUncached(load_.address+layout_.functionNative,loadNative_))return fail("character loader native entries unreadable");
+        for(const auto address:{event,makeNative_,loadNative_})
+            if(!moduleSectionContains(memory,module,address,1,true)||!memory.executable(address))return fail("character loader native entry outside module executable memory");
         memory_=&memory;event_=reinterpret_cast<Event>(event);
         if(!memory.get(receiver_.address,table)||!liveBinding())return fail("character loader live function pointer mismatch");
         error.clear();return true;

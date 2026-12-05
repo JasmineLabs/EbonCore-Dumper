@@ -75,10 +75,10 @@ k.FreeConsole()
 
 @unittest.skipUnless(os.name == "nt" and HOST.is_file() and DLL.is_file(), "build the Windows DLL self-test first")
 class DllCaptureTests(unittest.TestCase):
-    def run_capture(self, root: Path, mode: str) -> Path:
+    def run_capture(self, root: Path, mode: str, capture_name: str = "capture") -> Path:
         dll = root / "EbonDumper.dll"
         shutil.copy2(DLL, dll)
-        output = root / "capture"
+        output = root / capture_name
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
@@ -103,17 +103,118 @@ class DllCaptureTests(unittest.TestCase):
             self.assertTrue(state["layout_verified"])
             self.assertTrue(state["property_layout_verified"])
 
-    def test_hash_mismatch_preserves_both_fingerprints_without_starting_capture(self):
+    def test_new_build_discovers_cleared_bindings_and_reuses_validated_profile_cache(self):
         with tempfile.TemporaryDirectory(prefix="ebon-dll-hash-mismatch-") as temporary:
-            output = self.run_capture(Path(temporary), "hash_mismatch")
-            binding = json.loads((output / "module_validation.json").read_text())
+            root = Path(temporary)
+            output = self.run_capture(root, "hash_mismatch", "capture-first")
+            binding = json.loads((output / "module_validation.json").read_text(encoding="utf-8"))
+            state = json.loads((output / "dump_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(binding["status"], "matched")
+            self.assertTrue(binding["automatic_profile"])
+            self.assertFalse(binding["profile_cache_loaded"])
+            self.assertEqual(binding["template_sha256"], "0" * 64)
+            self.assertEqual(binding["expected_sha256"], binding["actual_sha256"])
+            self.assertIn(state["status"], ("complete", "complete_with_unresolved"))
+            self.assertTrue(state["layout_verified"])
+            self.assertTrue(state["property_layout_verified"])
+            self.assertTrue(state["function_layout_verified"])
+            self.assertTrue(state["function_layout_inferred"])
+            functions = [row for row in map(json.loads, (output / "types.jsonl").read_text().splitlines())
+                         if row["kind"] == "function"]
+            loader = json.loads((output / 'character_loader_ready.json').read_text())
+            self.assertFalse(loader['enabled'])
+            self.assertEqual(loader['status'], 'unavailable')
+            self.assertIn('unverified', loader['error'])
+            self.assertEqual(len(functions), 16)
+            self.assertEqual({row["parameter_size"] for row in functions}, {0, 4, 8, 12})
+            self.assertTrue(all(row["flags"] is not None and row["native_rva"] is not None for row in functions))
+            cache = Path(binding["profile_cache_path"])
+            self.assertTrue(cache.is_file())
+            cache_text = cache.read_text(encoding="utf-8")
+            self.assertIn(binding["actual_sha256"], cache_text)
+            self.assertIn("name_pool_rva=", cache_text)
+            self.assertIn("function_params_size_offset=182", cache_text)
+            second = self.run_capture(root, "hash_mismatch_repeat", "capture-second")
+            second_binding = json.loads((second / "module_validation.json").read_text(encoding="utf-8"))
+            second_state = json.loads((second / "dump_state.json").read_text(encoding="utf-8"))
+            self.assertTrue(second_binding["automatic_profile"])
+            self.assertTrue(second_binding["profile_cache_loaded"])
+            self.assertTrue(second_state["success"])
+            self.assertTrue(second_state["function_layout_verified"])
+            self.assertFalse(second_state["function_layout_inferred"])
+            self.assertEqual(second_binding["profile_cache_path"], str(cache))
+
+    def test_new_build_discovers_shifted_function_layout(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-shifted-functions-") as temporary:
+            output = self.run_capture(Path(temporary), "hash_mismatch_shifted")
             state = json.loads((output / "dump_state.json").read_text())
-            self.assertEqual(binding["status"], "profile_mismatch")
-            self.assertEqual(binding["expected_sha256"], "0" * 64)
-            self.assertEqual(len(binding["actual_sha256"]), 64)
-            self.assertIn(binding["actual_sha256"], state["errors"][0])
+            self.assertTrue(state["success"])
+            self.assertTrue(state["function_layout_verified"])
+            self.assertEqual(state["function_layout"]["flags"], 184)
+            self.assertEqual(state["function_layout"]["parameter_size"], 190)
+            self.assertEqual(state["function_layout"]["native"], 224)
+            generate_sdk(output, Path(temporary) / "sdk")
+
+    def test_ambiguous_function_layout_stops_without_repeated_capture(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-ambiguous-functions-") as temporary:
+            root = Path(temporary)
+            output = self.run_capture(root, "hash_mismatch_ambiguous")
+            state = json.loads((output / "dump_state.json").read_text())
             self.assertFalse(state["success"])
-            self.assertFalse((output / "objects.jsonl").exists())
+            self.assertFalse(state["function_layout_verified"])
+            self.assertIn("ambiguous", state["function_layout_error"])
+            self.assertEqual((root / "fixture.log").read_text().count("discovery attempt"), 1)
+
+    def test_obsolete_cache_is_ignored_and_replaced(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-legacy-function-cache-") as temporary:
+            root = Path(temporary)
+            first = self.run_capture(root, "hash_mismatch", "first")
+            binding = json.loads((first / "module_validation.json").read_text())
+            cache = Path(binding["profile_cache_path"])
+            lines = [line.replace("EbonCurrentBuild-v1", "ObsoleteCache-v1")
+                     for line in cache.read_text().splitlines() if not line.startswith("function_")]
+            cache.write_text("\n".join(lines) + "\n")
+            second = self.run_capture(root, "hash_mismatch", "second")
+            state = json.loads((second / "dump_state.json").read_text())
+            self.assertTrue(state["success"])
+            self.assertTrue(state["function_layout_inferred"])
+            self.assertIn("format=EbonCurrentBuild-v1", cache.read_text())
+
+    def test_wrong_cached_function_offset_is_revalidated(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-dll-wrong-function-cache-") as temporary:
+            root = Path(temporary)
+            first = self.run_capture(root, "hash_mismatch", "first")
+            binding = json.loads((first / "module_validation.json").read_text())
+            cache = Path(binding["profile_cache_path"])
+            cache.write_text(cache.read_text().replace("function_params_size_offset=182", "function_params_size_offset=184"))
+            second = self.run_capture(root, "hash_mismatch_repeat", "second")
+            state = json.loads((second / "dump_state.json").read_text())
+            self.assertTrue(state["success"])
+            self.assertTrue(state["function_layout_inferred"])
+            self.assertEqual(state["function_layout"]["parameter_size"], 182)
+
+    def test_current_cache_wrong_globals_fall_back_and_new_hash_overwrites_same_file(self):
+        with tempfile.TemporaryDirectory(prefix="ebon-current-cache-") as temporary:
+            root = Path(temporary)
+            first = self.run_capture(root, "hash_mismatch", "first")
+            binding = json.loads((first / 'module_validation.json').read_text())
+            cache = Path(binding['profile_cache_path'])
+            from tools.ebon.config import load_profile
+            values = load_profile(cache)
+            values['name_pool_rva'] = '0x1000'
+            values['object_array_rva'] = '0x2000'
+            cache.write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+            second = self.run_capture(root, 'hash_mismatch_repeat', 'second')
+            self.assertTrue(json.loads((second/'dump_state.json').read_text())['success'])
+            values = load_profile(cache)
+            self.assertNotEqual(values['name_pool_rva'], '0x1000')
+            values['exe_sha256'] = 'f' * 64
+            cache.write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+            third = self.run_capture(root, 'hash_mismatch', 'third')
+            self.assertFalse(json.loads((third/'module_validation.json').read_text())['profile_cache_loaded'])
+            self.assertEqual(load_profile(cache)['exe_sha256'], binding['actual_sha256'])
+            self.assertFalse((root/'.versions').exists())
+            self.assertEqual(list(root.glob('.current_build.*')), [cache])
 
     def test_dll_discovers_collects_and_generates_sdk(self):
         with tempfile.TemporaryDirectory(prefix="ebon-dll-complete-") as temporary:
@@ -234,7 +335,8 @@ class DllCaptureTests(unittest.TestCase):
                 listener.update(runs=3, last_output=str(output))
                 listener_path.write_text(json.dumps(listener))
                 state = wait_body(3)
-                self.assertEqual((Path(state["backup_directory"]) / "keep.txt").read_text(), "previous output")
+                self.assertIsNone(state["backup_directory"])
+                self.assertEqual(list(sdk.parent.glob("CppSDK.previous_*")), [])
                 self.assertEqual(json.loads((sdk / "sdk_manifest.json").read_text())["source_capture"], str(output))
             finally:
                 viewer.terminate()

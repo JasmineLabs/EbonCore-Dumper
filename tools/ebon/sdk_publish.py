@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import time
 import uuid
+import warnings
 
 from .cpp_sdk import generate_cpp_sdk
 from .sdk_codegen import CodegenError
@@ -91,6 +92,7 @@ def publish_cpp_sdk(capture: Path, output: Path, **generation_options) -> dict:
                 # candidate rather than destroying minutes of successful generation.
                 ready=output.parent/f"{output.name}.ready_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
                 stage.rename(ready)
+                warnings.warn(f"SDK publication directory is locked; complete candidate retained at {ready}")
                 return {"sdk_output":str(ready),"requested_sdk_output":str(output),"backup_directory":None,
                         "publication_status":"ready_output_locked","manifest":manifest}
         try:
@@ -99,5 +101,9 @@ def publish_cpp_sdk(capture: Path, output: Path, **generation_options) -> dict:
             if backup is not None and not output.exists():
                 backup.rename(output)
             raise
-    return {"sdk_output": str(output), "backup_directory": str(backup) if backup else None,
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+            if backup.exists():
+                warnings.warn(f"Old SDK directory remains locked: {backup}")
+    return {"sdk_output": str(output), "backup_directory": None,
             "publication_status":"published","manifest": manifest}

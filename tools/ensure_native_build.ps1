@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = 'build-aes')
+param([string]$OutputDirectory = 'build')
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
 $OutputPath = Join-Path $ProjectRoot $OutputDirectory
@@ -24,12 +24,24 @@ foreach ($Target in $Targets) {
         break
     }
 }
-if (-not $NeedsBuild) { exit 0 }
-Write-Host "Native AES capture tools are missing or older than the source; rebuilding $OutputDirectory."
+$SelectionFile = Join-Path $ProjectRoot '.work/native-build-directory.txt'
+New-Item -ItemType Directory -Path (Split-Path $SelectionFile -Parent) -Force | Out-Null
+if (-not $NeedsBuild) {
+    [IO.File]::WriteAllText($SelectionFile, $OutputPath)
+    exit 0
+}
+$Running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(HTGame|EbonDumper|EbonDebugInject|Ebon.*SelfTest)$' })
+if ($Running.Count -gt 0) {
+    $OutputDirectory = 'build-test/run-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID
+    $OutputPath = Join-Path $ProjectRoot $OutputDirectory
+}
+Write-Host "Native capture tools are missing or older than the source; rebuilding $OutputDirectory."
 Push-Location $ProjectRoot
 try {
     & (Join-Path $ProjectRoot 'build_native.bat') $OutputDirectory
-    exit $LASTEXITCODE
+    $BuildExit = $LASTEXITCODE
+    if ($BuildExit -eq 0) { [IO.File]::WriteAllText($SelectionFile, $OutputPath) }
+    exit $BuildExit
 } finally {
     Pop-Location
 }

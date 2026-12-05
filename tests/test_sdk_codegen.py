@@ -60,6 +60,17 @@ def make_dump(root: Path, *, status: str = "complete", field_offset: int = 8) ->
 
 
 class SdkCodegenTests(unittest.TestCase):
+    def test_rejects_unverified_required_function_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dump = make_dump(root)
+            state_path = dump / "dump_state.json"
+            state = json.loads(state_path.read_text())
+            state.update(function_layout_required=True, function_layout_verified=False)
+            state_path.write_text(json.dumps(state))
+            with self.assertRaisesRegex(CodegenError, "UFunction layout"):
+                generate_sdk(dump, root / "sdk")
+
     def test_generates_reflection_headers_with_layout_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -10,6 +10,132 @@ class CaptureCancelled final : public std::runtime_error {
 public:
     CaptureCancelled():std::runtime_error("reflection capture cancelled by F6"){}
 };
+class FunctionLayoutError final : public std::runtime_error {
+public:
+    explicit FunctionLayoutError(const std::string& reason):std::runtime_error(reason){}
+};
+
+struct ProcessEventBinding {
+    int index=-1;std::uint64_t rva=0,playerRva=0,actorRva=0;
+    bool verified=false;std::string status="not_discovered";
+    void apply(Config& config)const{
+        config.values["process_event_verified"]=verified?"1":"0";
+        config.values["process_event_status"]=status;
+        config.values["process_event_vtable_index"]=std::to_string(verified?index:-1);
+        config.values["process_event_rva"]=hex(verified?rva:0);
+        config.values["process_event_playerstate_rva"]=hex(verified?playerRva:0);
+    }
+    std::string json()const{return "\"process_event_verified\":"+std::string(verified?"true":"false")+
+        ",\"process_event_status\":"+quote(status)+",\"process_event_vtable_index\":"+std::to_string(verified?index:-1)+
+        ",\"process_event_rva\":"+(verified?quote(hex(rva)):"null")+
+        ",\"process_event_playerstate_rva\":"+(playerRva?quote(hex(playerRva)):"null")+
+        ",\"process_event_actor_rva\":"+(actorRva?quote(hex(actorRva)):"null");}
+};
+// Conservative instruction lengths for the scalar/SSE instructions accepted by
+// the semantic probe. Unknown encodings stop discovery instead of scanning
+// immediates or displacement bytes as if they were instructions.
+inline std::size_t probeInstructionLength(const unsigned char* code,std::size_t size){
+    std::size_t i=0;bool word=false,rexW=false;
+    while(i<size){const auto p=code[i];
+        if(p==0x66){word=true;++i;}else if(p==0xf2||p==0xf3||p==0x2e||p==0x3e||p==0x64||p==0x65)++i;
+        else if(p>=0x40&&p<=0x4f){rexW=(p&8)!=0;++i;}else break;
+    }
+    if(i>=size||i>=15)return 0;
+    const auto opcode=code[i++];bool modrm=false;std::size_t immediate=0;
+    if((opcode>=0x50&&opcode<=0x5f)||opcode==0x90||opcode==0xc3||opcode==0xcc){}
+    else if(opcode==0xe8||opcode==0xe9)immediate=4;
+    else if(opcode==0xeb||(opcode>=0x70&&opcode<=0x7f)||opcode==0x6a)immediate=1;
+    else if(opcode==0x68)immediate=word?2:4;
+    else if(opcode==0xc2)immediate=2;
+    else if(opcode>=0xb8&&opcode<=0xbf)immediate=rexW?8:word?2:4;
+    else if(opcode>=0xb0&&opcode<=0xb7)immediate=1;
+    else if(opcode==0x0f){
+        if(i>=size)return 0;const auto second=code[i++];
+        if(second>=0x80&&second<=0x8f)immediate=4;
+        else if((second>=0x40&&second<=0x4f)||(second>=0x90&&second<=0x9f)||
+            second==0xb6||second==0xb7||second==0xbe||second==0xbf||second==0xaf||second==0x1f||
+            second==0x10||second==0x11||second==0x28||second==0x29||second==0x57||second==0x58||second==0x59||
+            second==0x6f||second==0x7f||second==0xef)modrm=true;else return 0;
+    }else if((opcode<=0x3b&&(opcode&7)<=3)||opcode==0x63||opcode==0x69||opcode==0x6b||
+        (opcode>=0x80&&opcode<=0x8f)||opcode==0xc0||opcode==0xc1||opcode==0xc6||opcode==0xc7||
+        (opcode>=0xd0&&opcode<=0xd3)||opcode==0xf6||opcode==0xf7||opcode==0xfe||opcode==0xff){
+        modrm=true;
+        if(opcode==0x69||opcode==0x81||opcode==0xc7)immediate=word?2:4;
+        if(opcode==0x6b||opcode==0x80||opcode==0x82||opcode==0x83||opcode==0xc0||opcode==0xc1||opcode==0xc6)immediate=1;
+    }else if(opcode==0xa8||opcode==0x3c||opcode==0x04||opcode==0x0c||opcode==0x14||opcode==0x1c||opcode==0x24||opcode==0x2c||opcode==0x34)immediate=1;
+    else if(opcode==0xa9||opcode==0x3d||opcode==0x05||opcode==0x0d||opcode==0x15||opcode==0x1d||opcode==0x25||opcode==0x2d||opcode==0x35)immediate=word?2:4;
+    else return 0;
+    if(modrm){
+        if(i>=size)return 0;const auto m=code[i++];const auto mode=m>>6,reg=(m>>3)&7,rm=m&7;
+        if((opcode==0xf6||opcode==0xf7)&&reg<=1)immediate=opcode==0xf6?1:word?2:4;
+        if(mode!=3){
+            if(rm==4){if(i>=size)return 0;const auto sib=code[i++];if(mode==0&&(sib&7)==5)i+=4;}
+            if(mode==0&&rm==5)i+=4;
+            if(mode==1)i+=1;if(mode==2)i+=4;
+        }
+    }
+    i+=immediate;return i<=size&&i<=15?i:0;
+}
+inline bool processEventSemantics(const MemoryReader& memory,const Module& module,std::uint64_t address,
+                                  std::int64_t flagsOffset,std::int64_t parmsOffset){
+    if(flagsOffset<0||parmsOffset<0||!moduleSectionContains(memory,module,address,32,true)||!memory.executable(address))return false;
+    const auto size=(std::size_t)std::min<std::uint64_t>(0x400,module.size-(address-module.base));
+    std::vector<unsigned char> bytes(size);if(size<32||!memory.copyUncached(address,bytes.data(),size))return false;
+    bool flags=false,parms=false,alias=false;
+    for(std::size_t i=0;i+10<=size;){
+        const auto* b=bytes.data()+i;const auto length=probeInstructionLength(b,size-i);
+        if(!length)break;
+        std::int32_t displacement=0;std::uint32_t mask=0;
+        if(i<0xa0&&length==10&&b[0]==0xf7&&b[1]==0x82){std::memcpy(&displacement,b+2,4);std::memcpy(&mask,b+6,4);
+            if(displacement==flagsOffset&&mask==0x400)flags=true;}
+        if(length==7&&b[0]==0x0f&&b[1]==0xb7&&(b[2]&0xc7)==0x87){std::memcpy(&displacement,b+3,4);if(displacement==parmsOffset)parms=true;}
+        if(i<0x80&&length==3&&b[0]==0x4d&&b[1]==0x8b&&b[2]==0xf0)alias=true;
+        if(flags&&parms&&alias)return true;
+        if(b[0]==0xc3||b[0]==0xc2||b[0]==0xcc)break;
+        i+=length;
+    }
+    return flags&&parms&&alias;
+}
+inline ProcessEventBinding discoverProcessEvent(const MemoryReader& memory,const Module& module,
+    const std::vector<CodeEvidenceVtable>& tables,std::int64_t flagsOffset,std::int64_t parmsOffset){
+    ProcessEventBinding result;const CodeEvidenceVtable* root=nullptr;
+    for(const auto& table:tables)if(table.objectPath=="/Script/CoreUObject.Default__Object")root=&table;
+    if(!root){result.status="root_cdo_not_observed";return result;}
+    std::vector<unsigned> matches;
+    for(unsigned slot=40;slot<=120&&slot<root->entries.size();++slot)
+        if(processEventSemantics(memory,module,root->entries[slot],flagsOffset,parmsOffset))matches.push_back(slot);
+    if(matches.size()!=1){result.status=matches.empty()?"semantics_not_found":"ambiguous_semantics";return result;}
+    result.index=(int)matches.front();result.rva=root->entries[result.index]-module.base;
+    for(const auto& table:tables){
+        const bool player=table.objectPath=="/Script/HTGame.Default__HTPlayerState";
+        const bool actor=table.objectPath=="/Script/Engine.Default__Actor";
+        if(!player&&!actor)continue;
+        if((std::size_t)result.index>=table.entries.size()){result.status="derived_slot_missing";return result;}
+        const auto target=table.entries[result.index];
+        if(target<module.base||target-module.base>=module.size||!memory.executable(target)){
+            result.status="derived_slot_not_executable";return result;
+        }
+        std::uint64_t live=0;if(!memory.getUncached(table.vtableAddress+result.index*8,live)||live!=target){result.status="derived_slot_changed";return result;}
+        (player?result.playerRva:result.actorRva)=target-module.base;
+    }
+    for(const auto rva:{result.playerRva,result.actorRva})if(rva&&rva!=result.rva){
+        const auto target=module.base+rva;bool delegates=false;
+        if(!moduleSectionContains(memory,module,target,32,true)){result.status="derived_not_in_executable_section";return result;}
+        std::array<unsigned char,1024> bytes{};
+        if(memory.copyUncached(target,bytes.data(),bytes.size()))for(std::size_t i=0;i+5<=bytes.size();){
+            const auto length=probeInstructionLength(bytes.data()+i,bytes.size()-i);if(!length)break;
+            if((bytes[i]==0xe8||bytes[i]==0xe9)&&length==5){std::int32_t delta=0;std::memcpy(&delta,bytes.data()+i+1,4);
+                if(target+i+5+delta==module.base+result.rva){delegates=true;break;}}
+            if(bytes[i]==0xc3||bytes[i]==0xc2||bytes[i]==0xcc)break;i+=length;
+        }
+        if(!delegates&&!processEventSemantics(memory,module,target,flagsOffset,parmsOffset)){
+            result.status="derived_semantics_unverified";return result;
+        }
+    }
+    std::uint64_t live=0;if(!memory.getUncached(root->vtableAddress+result.index*8,live)||live!=root->entries[result.index]){
+        result.status="root_slot_changed";return result;}
+    result.verified=true;result.status="unique_semantics_and_live_vtables_verified";return result;
+}
 
 struct Layout {
     std::int64_t poolBlocks=16,poolBlock=8,poolCursor=12,nameShift=6,nameWide=1,nameHeader=2,nameStride=2,nameBits=16;
@@ -47,6 +173,8 @@ struct Layout {
         if(itemFlags<0||itemSerial<0||itemFlags+4>itemStride||itemSerial+4>itemStride||itemObject+8>itemStride)throw std::runtime_error("object item identity exceeds stride");
         for(auto n:{objFlags,functionRpcId,functionRpcResponseId,propertyRepIndex,propertyRepCondition,propertyRepNotify})
             if(n< -1||n>4096)throw std::runtime_error("network layout offset outside supported -1..4096");
+        for(auto n:{functionFlags,functionParmsSize,functionNative})
+            if(n< -1||n>4096)throw std::runtime_error("function layout offset outside supported -1..4096");
         const auto maxObjectLimit=unboundedCapture?std::numeric_limits<std::int32_t>::max():10000000;
         const auto maxFieldLimit=unboundedCapture?std::numeric_limits<std::int64_t>::max():65536;
         const auto maxScanLimit=unboundedCapture?std::numeric_limits<std::int64_t>::max()/(1024*1024):4096;
@@ -86,6 +214,10 @@ class Reflection {
     std::uint64_t pool_=0,objects_=0,chunkTable_=0;std::int32_t count_=0,block_=0,cursor_=0;
     bool layoutVerified_=false,propertyLayoutVerified_=false;
     bool propertyLayoutInferred_=false;
+    bool functionLayoutVerified_=false,functionLayoutInferred_=false;
+    std::size_t functionObjectCount_=0,functionLayoutSamples_=0;
+    std::string functionLayoutFailure_;
+    std::vector<std::string> functionLayoutEvidence_;
     ULONGLONG deadline_=0;
     std::function<bool()> cancellationCheck_;
     mutable std::string lastArrayFailure_;
@@ -132,6 +264,7 @@ public:
     std::vector<std::uint64_t> poolCandidates,arrayCandidates;
     std::vector<std::string> invalidObjectSamples,fieldLayoutProbes;
     std::vector<std::string> excludedTypes;
+    ProcessEventBinding processEvent;
     std::vector<std::string> runtimeVtables;
     std::vector<CodeEvidenceVtable> runtimeVtableRecords;
     CodeEvidenceReport codeEvidence;
@@ -143,6 +276,7 @@ public:
     std::size_t nullSlots=0,invalidObjects=0,propertyCount=0;
     explicit Reflection(const MemoryReader& m,const Config& c,Module module):mem_(m),config_(c),module_(std::move(module)),l_(c){}
     const Layout& layout()const{return l_;}
+    bool functionLayoutVerified()const{return functionLayoutVerified_;}
     std::uint64_t poolAddress()const{return pool_;}std::uint64_t objectArrayAddress()const{return objects_;}
     std::int32_t objectCount()const{return count_;}
     bool resourceInventoryUsable(std::size_t minObjects=1000,std::size_t minTypes=1000,
@@ -333,10 +467,10 @@ public:
         errors.clear();unresolved.clear();poolCandidates.clear();arrayCandidates.clear();
         pool_=objects_=chunkTable_=0;layoutVerified_=false;names_.clear();resetPoolBounds();
         const auto np=config_.number("name_pool_rva",0),oa=config_.number("object_array_rva",0);if(np<0||oa<0)throw std::runtime_error("RVA must be nonnegative");
-        if(np){pool_=module_.base+np;if((std::uint64_t)np>=module_.size||!validatePool(pool_)){errors.push_back("configured name pool did not validate");return false;}}
+        if(np&&(std::uint64_t)np<module_.size&&validatePool(module_.base+np))pool_=module_.base+np;
         else {scan(true);if(poolCandidates.size()!=1){errors.push_back("name pool discovery requires one validated candidate; found "+std::to_string(poolCandidates.size()));return false;}pool_=poolCandidates.front();}
         names_.clear();
-        if(oa){objects_=module_.base+oa;if((std::uint64_t)oa>=module_.size||!validateArray(objects_)){errors.push_back("configured object array did not validate against UObject/Class samples: "+lastArrayFailure_);return false;}}
+        if(oa&&(std::uint64_t)oa<module_.size&&validateArray(module_.base+oa))objects_=module_.base+oa;
         else {scan(false);if(arrayCandidates.size()!=1){errors.push_back("object array discovery requires one validated candidate; found "+std::to_string(arrayCandidates.size()));return false;}objects_=arrayCandidates.front();}
         if(!arrayHeader(objects_,chunkTable_,count_)){errors.push_back("object array changed while reading");return false;}layoutVerified_=true;return true;
     }
@@ -388,6 +522,167 @@ public:
             if(valid*100>=samples.size()*80)matches.push_back(candidate);
         }
         if(matches.size()==1){l_=matches.front();propertyLayoutInferred_=true;}
+    }
+    static bool isFunctionObject(const Object& object) {
+        return object.className=="Function"||object.className=="DelegateFunction"||
+               object.className=="SparseDelegateFunction";
+    }
+    void validateFunctionLayout() {
+        functionLayoutVerified_=functionLayoutInferred_=false;
+        functionObjectCount_=functionLayoutSamples_=0;
+        functionLayoutFailure_.clear();functionLayoutEvidence_.clear();
+        std::vector<const Object*> functions;
+        for(const auto& object:objects)if(isFunctionObject(object))functions.push_back(&object);
+        functionObjectCount_=functions.size();
+        if(functions.empty())return;
+        const bool automatic=config_.number("function_layout_auto",0)!=0||
+                             l_.functionFlags<0||l_.functionParmsSize<0;
+        if(!automatic){functionLayoutVerified_=true;return;}
+        const auto unavailable=[&](const std::string& reason){
+            l_.functionFlags=l_.functionParmsSize=l_.functionNative=-1;
+            functionLayoutFailure_="UFunction layout unavailable: "+reason+
+                "; need independently validated function_flags_offset and function_params_size_offset for build "+moduleSha256;
+            if(!config_.number("allow_partial_function_layout",0))throw FunctionLayoutError(functionLayoutFailure_);
+            errors.push_back(functionLayoutFailure_);
+        };
+        // Reflection supplies the actual inherited/subclass extents. Do not scan
+        // UStruct's PropertiesSize or unrelated memory for a coincidental match.
+        std::int32_t first=-1,last=-1;
+        for(const auto& object:objects){
+            if(object.name!="Function"||object.className!="Class")continue;
+            std::uint64_t super=0;std::int32_t baseSize=0,functionSize=0;
+            if(!read(object.address,l_.structSuper,super))continue;
+            const auto parent=objectMap_.find(super);
+            if(parent==objectMap_.end()||parent->second.name!="Struct"||parent->second.className!="Class"||
+               !read(super,l_.structSize,baseSize)||!read(object.address,l_.structSize,functionSize))continue;
+            if(baseSize<std::max({l_.structAlignment+l_.structAlignmentWidth,l_.objIndex+4,l_.objClass+8})||baseSize>4096||
+               functionSize<baseSize+8||functionSize>4096||functionSize-baseSize>512)continue;
+            if(first>=0&&(first!=baseSize||last!=functionSize)){
+                unavailable("conflicting reflected Struct/Function sizes");return;
+            }
+            first=baseSize;last=functionSize;
+        }
+        if(first<0){unavailable("reflected Function -> Struct class sizes were not recovered");return;}
+        struct Sample {
+            const Object* object=nullptr;
+            std::vector<std::uint8_t> header;
+            std::uint16_t parameterEnd=0;
+            std::uint8_t parameters=0;
+            bool outParameters=false;
+        };
+        std::vector<Sample> samples;
+        // Spread samples across the inventory so delegates, native functions and
+        // Blueprint functions can all contribute independent constraints.
+        const auto step=std::max<std::size_t>(1,functions.size()/128);
+        for(std::size_t i=0;i<functions.size()&&samples.size()<128;i+=step){
+            checkDeadline();const auto& object=*functions[i];
+            Sample sample;sample.object=&object;sample.header.resize(last);
+            if(!mem_.copyUncached(object.address,sample.header.data(),sample.header.size()))continue;
+            std::int32_t index=-1;std::uint64_t klass=0;
+            std::memcpy(&index,sample.header.data()+l_.objIndex,sizeof(index));
+            std::memcpy(&klass,sample.header.data()+l_.objClass,sizeof(klass));
+            if(index!=object.index||klass!=object.klass)continue;
+            std::uint32_t objectFlags=0;
+            if(!read(object.address,l_.objFlags,objectFlags)||(objectFlags&0x0001c010u))continue;
+            std::int32_t size=0;std::uint64_t field=0;
+            if(!read(object.address,l_.structSize,size)||size<0||size>l_.maxTypeSize||
+               !read(object.address,l_.structFields,field))continue;
+            std::set<std::uint64_t> seen;bool valid=true;
+            while(field){
+                if(seen.size()>=4096||!seen.insert(field).second||!propertySample(field,l_,size)){valid=false;break;}
+                std::uint64_t flags=0,next=0;std::int32_t offset=0,element=0,array=0;
+                if(!read(field,l_.propFlags,flags)||!read(field,l_.propOffset,offset)||
+                   !read(field,l_.propElement,element)||!read(field,l_.propArray,array)||
+                   !read(field,l_.fieldNext,next)){valid=false;break;}
+                if(flags&0x80){
+                    const auto end=(std::int64_t)offset+(std::int64_t)element*array;
+                    if(end>65535||sample.parameters==255){valid=false;break;}
+                    ++sample.parameters;
+                    sample.parameterEnd=std::max(sample.parameterEnd,(std::uint16_t)end);
+                    if((flags&0x100)&&!(flags&0x400))sample.outParameters=true;
+                }
+                field=next;
+            }
+            std::vector<std::uint8_t> after(last);
+            if(!valid||!mem_.copyUncached(object.address,after.data(),after.size())||after!=sample.header)continue;
+            samples.push_back(std::move(sample));
+        }
+        functionLayoutSamples_=samples.size();
+        unsigned nonempty=0;std::set<std::uint16_t> spans;
+        for(const auto& sample:samples)if(sample.parameterEnd){++nonempty;spans.insert(sample.parameterEnd);}
+        if(samples.size()<8||nonempty<4||spans.size()<2){
+            unavailable("insufficient diverse stable function samples ("+std::to_string(samples.size())+
+                " stable, "+std::to_string(nonempty)+" with parameters)");return;
+        }
+        const auto word=[&](const Sample& sample,std::int64_t offset,auto& value){
+            if(offset<first||offset+(std::int64_t)sizeof(value)>last)return false;
+            std::memcpy(&value,sample.header.data()+offset,sizeof(value));return true;
+        };
+        const auto enough=[&](unsigned count){return count*100>=samples.size()*95;};
+        const auto parametersMatch=[&](std::int64_t offset){
+            unsigned count=0,positive=0;
+            for(const auto& sample:samples){std::uint16_t value=0;
+                if(word(sample,offset,value)&&value==sample.parameterEnd){++count;if(value)++positive;}}
+            return enough(count)&&positive>=4;
+        };
+        const auto flagsMatch=[&](std::int64_t offset){
+            unsigned count=0;std::set<std::uint32_t> values;
+            for(const auto& sample:samples){std::uint32_t value=0;
+                if(!word(sample,offset,value)||!(value&0x0c0e8000u))continue;
+                if(bool(value&0x00400000u)!=sample.outParameters)continue;
+                if(sample.object->className!="Function"&&!(value&0x00100000u))continue;
+                ++count;values.insert(value);
+            }
+            return enough(count)&&values.size()>=2;
+        };
+        std::vector<std::int64_t> flagsCandidates,parameterCandidates,countCandidates;
+        for(std::int64_t offset=(first+1)&~1;offset+2<=last;offset+=2)
+            if(parametersMatch(offset))parameterCandidates.push_back(offset);
+        for(std::int64_t offset=(first+3)&~3;offset+4<=last;offset+=4)
+            if(flagsMatch(offset))flagsCandidates.push_back(offset);
+        for(std::int64_t offset=first;offset<last;++offset){
+            unsigned count=0;
+            for(const auto& sample:samples){std::uint8_t value=0;
+                if(word(sample,offset,value)&&value==sample.parameters)++count;}
+            if(enough(count))countCandidates.push_back(offset);
+        }
+        functionLayoutEvidence_.push_back("inherited_size="+std::to_string(first)+" function_size="+std::to_string(last)+
+            " stable_samples="+std::to_string(samples.size())+" flags_candidates="+std::to_string(flagsCandidates.size())+
+            " parameter_size_candidates="+std::to_string(parameterCandidates.size())+
+            " parameter_count_candidates="+std::to_string(countCandidates.size()));
+        for(std::size_t i=0;i<std::min<std::size_t>(8,samples.size());++i){
+            const auto& sample=samples[i];std::ostringstream raw;
+            for(auto j=first;j<last;++j)raw<<std::hex<<std::setw(2)<<std::setfill('0')<<(unsigned)sample.header[j];
+            functionLayoutEvidence_.push_back(sample.object->path+" address="+hex(sample.object->address)+
+                " parameter_count="+std::to_string(sample.parameters)+" parameter_end="+std::to_string(sample.parameterEnd)+
+                " header_offset="+std::to_string(first)+" bytes="+raw.str());
+        }
+        // An exact-build cache is still checked against fresh samples. Failed
+        // cached offsets fall back to unique discovery rather than being trusted.
+        const bool cached=config_.number("function_layout_cached",0)!=0;
+        const bool cacheAccepted=cached&&flagsMatch(l_.functionFlags)&&parametersMatch(l_.functionParmsSize)&&countCandidates.size()==1;
+        if(cacheAccepted){
+            flagsCandidates={l_.functionFlags};parameterCandidates={l_.functionParmsSize};
+        }
+        if(flagsCandidates.size()!=1||parameterCandidates.size()!=1||countCandidates.size()!=1||
+           flagsCandidates.front()==parameterCandidates.front()||countCandidates.front()==parameterCandidates.front()){
+            unavailable("function flags/parameter size/count candidates are absent or ambiguous; see function_layout_evidence");return;
+        }
+        l_.functionFlags=flagsCandidates.front();l_.functionParmsSize=parameterCandidates.front();
+        std::vector<std::int64_t> nativeCandidates;
+        for(std::int64_t offset=(first+7)&~7;offset+8<=last;offset+=8){
+            unsigned checked=0,valid=0;
+            for(const auto& sample:samples){std::uint32_t flags=0;std::uint64_t address=0;
+                word(sample,l_.functionFlags,flags);if(!(flags&0x400))continue;
+                ++checked;
+                if(word(sample,offset,address)&&address>=module_.base&&address-module_.base<module_.size&&
+                   mem_.executable(address))++valid;
+            }
+            if(checked>=4&&valid*100>=checked*95)nativeCandidates.push_back(offset);
+        }
+        l_.functionNative=nativeCandidates.size()==1?nativeCandidates.front():-1;
+        if(l_.functionNative<0)optionalUnresolved.push_back("UFunction native entry offset unavailable; native RVAs omitted");
+        functionLayoutVerified_=true;functionLayoutInferred_=!cacheAccepted;
     }
     void readFields(Type& type) {
         std::uint64_t field=0;if(!read(type.address,l_.structFields,field)){type.complete=false;errors.push_back("unreadable ChildProperties: "+type.path);return;}
@@ -528,6 +823,8 @@ public:
             }objects.push_back(o);objectMap_[address]=o;}
         if(objects.size()<3){errors.push_back("fewer than three valid objects collected");return false;}
         inferPropertyLayout();
+        report("function_layout",0,objects.size());
+        validateFunctionLayout();
         runtimeVtables.clear();
         runtimeVtableRecords.clear();
         for(const auto& object:objects){
@@ -552,6 +849,9 @@ public:
                 runtimeVtableRecords.push_back(std::move(vt));
             }
         }
+        processEvent={};
+        if(functionLayoutVerified_)processEvent=discoverProcessEvent(mem_,module_,runtimeVtableRecords,l_.functionFlags,l_.functionParmsSize);
+        else processEvent.status="function_layout_unverified";
         LivePageReader liveMem(mem_);
         std::size_t processed=0;
         for(const auto& o:objects){if((processed&127)==0){checkDeadline();report("types",processed,objects.size());}++processed;Type t;t.address=o.address;t.name=o.name;t.path=o.path;
@@ -576,6 +876,8 @@ public:
             if(liveSdk){
                 header.resize((std::size_t)std::max({l_.objName+l_.nameNumber+4,l_.objClass+8,l_.objFlags+4,
                     l_.objIndex+4,l_.structSuper+8,l_.structFields+8,l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth}));
+                if(t.kind=="function")header.resize(std::max(header.size(),(std::size_t)
+                    std::max({l_.functionFlags+4,l_.functionParmsSize+2,l_.functionNative+8})));
                 if(!reader_->copy(t.address,header.data(),header.size())){
                     excludedTypes.push_back(t.path+": unreadable live type header");continue;
                 }
@@ -584,7 +886,15 @@ public:
                 std::uint32_t alignment=0;
                 if(readAlignment(t.address,alignment)&&t.size)t.alignment=alignment;
                 if(read(t.address,l_.structSuper,super)){if(super&&objectMap_.count(super))t.super=objectMap_.at(super).path;else if(super){t.complete=false;errors.push_back("super is absent from object inventory: "+t.path);}}else{t.complete=false;errors.push_back("unreadable SuperStruct: "+t.path);}
-                if(t.kind=="function"){std::uint32_t flags=0;std::uint16_t ps=0;std::uint64_t fn=0;if(read(t.address,l_.functionFlags,flags))t.flags=flags;if(read(t.address,l_.functionParmsSize,ps)&&(!t.size||ps<=*t.size))t.parameterSize=ps;else{t.complete=false;errors.push_back("unreadable function parameter size: "+t.path);}if(read(t.address,l_.functionNative,fn)&&fn>=module_.base&&fn<module_.base+module_.size&&mem_.executable(fn))t.nativeRva=fn-module_.base;
+                if(t.kind=="function"){std::uint32_t flags=0;std::uint16_t ps=0;std::uint64_t fn=0;
+                    if(!functionLayoutVerified_)t.complete=false;
+                    else {
+                        if(read(t.address,l_.functionFlags,flags))t.flags=flags;
+                        else{t.complete=false;errors.push_back("unreadable function flags: "+t.path);}
+                        if(read(t.address,l_.functionParmsSize,ps)&&(!t.size||ps<=*t.size))t.parameterSize=ps;
+                        else{t.complete=false;errors.push_back("unreadable function parameter size: "+t.path);}
+                        if(read(t.address,l_.functionNative,fn)&&fn>=module_.base&&fn-module_.base<module_.size&&mem_.executable(fn))t.nativeRva=fn-module_.base;
+                    }
                     if(flags&0x40){++rpcCount;std::uint16_t id=0;if(l_.functionRpcId>=0&&read(t.address,l_.functionRpcId,id))t.rpcId=id;if(l_.functionRpcResponseId>=0&&read(t.address,l_.functionRpcResponseId,id))t.rpcResponseId=id;}
                 }
                 readFields(t);
@@ -660,11 +970,14 @@ public:
         }
         if(types.empty()){errors.push_back("no reflected types found; class/layout validation is insufficient");return false;}
         if(invalidObjects&&!liveSdk)unresolved.push_back(std::to_string(invalidObjects)+" non-null object slots failed validation (mutation or unknown layout)");
+        validateNetworkMetadata();
         if(beforeNetworkCollect)beforeNetworkCollect();
         if(includeNetwork&&config_.number("collect_network",1)!=0){
             collectClassNetworkTables();
             collectRuntimeNetworkCaches();
             collectNetworkCodeEvidence();
+            validateNetworkMetadata();
+            collectClassNetworkTables();
         }
         propertyLayoutVerified_=propertyCount>0;
         if(!propertyCount)unresolved.push_back("no FProperty metadata was recovered");
@@ -673,6 +986,100 @@ public:
     }
     std::string propertyJson(const Property& p)const {
         return "{\"kind\":\"property\",\"name\":"+quote(p.name)+",\"address\":"+quote(hex(p.address))+",\"type\":"+quote(p.type)+",\"offset\":"+std::to_string(p.offset)+",\"element_size\":"+std::to_string(p.element)+",\"array_dim\":"+std::to_string(p.array)+",\"size\":"+std::to_string((std::int64_t)p.array*p.element)+",\"flags\":"+quote(hex(p.flags))+",\"target\":"+(p.target.empty()?"null":quote(p.target))+",\"role\":"+quote(p.role)+",\"bool_mask\":"+(p.boolMask?std::to_string(*p.boolMask):"null")+",\"rep_index\":"+(p.repIndex?std::to_string(*p.repIndex):"null")+",\"rep_condition\":"+(p.repCondition?std::to_string(*p.repCondition):"null")+",\"rep_notify\":"+(p.repNotify.empty()?"null":quote(p.repNotify))+",\"detail\":"+p.detail+"}";
+    }
+    void validateNetworkMetadata(){
+        // Infer replication indices against independent UClass ClassReps records.
+        // Zero-filled padding is not evidence. Conditions/RPC service IDs require
+        // stronger semantic evidence than plausible small integers and stay null.
+        std::map<std::uint64_t,std::uint16_t> expected;
+        std::map<std::uint64_t,Property*> properties;
+        for(auto& type:types)if(type.kind=="class")for(auto& field:type.fields)if(field.flags&0x20)properties[field.address]=&field;
+        for(const auto& type:types)if(type.kind=="class")for(unsigned offset=0xb0;offset+16<=512;offset+=8){
+            std::uint64_t data=0;std::int32_t n=0,capacity=0;
+            if(!read(type.address,offset,data)||!read(type.address,offset+8,n)||!read(type.address,offset+12,capacity)||
+                n<2||n>8192||capacity<n||capacity>65536||!ptr(data))continue;
+            std::map<std::uint64_t,std::uint16_t> records;bool valid=true;
+            for(int i=0;i<n;++i){std::uint64_t address=0;std::int32_t array=0;
+                if(!mem_.get(data+i*16,address)||!mem_.get(data+i*16+8,array)||!properties.count(address)||
+                    array<0||array>=properties.at(address)->array||i<array){valid=false;break;}
+                records[address]=(std::uint16_t)(i-array);
+            }
+            if(valid)for(const auto& item:records){const auto it=expected.find(item.first);
+                if(it!=expected.end()&&it->second!=item.second){expected.clear();valid=false;break;}expected.insert(item);}
+        }
+        std::vector<std::int64_t> candidates;
+        if(expected.size()>=4)for(auto offset=l_.propFlags+8;offset+2<=l_.propOffset;offset+=2){
+            bool valid=true;std::set<std::uint16_t> distinct;
+            for(const auto& item:expected){std::uint16_t value=0;if(!read(item.first,offset,value)||value!=item.second){valid=false;break;}distinct.insert(value);}
+            if(valid&&distinct.size()>=2)candidates.push_back(offset);
+        }
+        const bool strict=config_.number("function_layout_auto",0)!=0;
+        if(!strict)return;
+        l_.propertyRepIndex=candidates.size()==1?candidates.front():-1;
+        // Recover RepNotify through real reflected functions in the owning class.
+        std::map<std::string,const Type*> functions;
+        for(const auto& type:types)if(type.kind=="function"&&type.complete)functions[type.path]=&type;
+        std::vector<std::int64_t> notifyCandidates;
+        for(auto offset=(l_.propOffset+7)&~std::int64_t(3);offset+8<=l_.propOffset+0x2c;offset+=4){
+            unsigned positive=0,negative=0;bool valid=true;
+            for(const auto& type:types)if(type.kind=="class")for(const auto& field:type.fields)if(field.flags&0x20){
+                const auto notify=name(field.address,offset);
+                if(field.flags&0x100000000ull){
+                    const auto found=functions.find(type.path+"."+notify);
+                    if(notify=="None"||found==functions.end()||!found->second->parameterSize){valid=false;break;}
+                    const auto& method=*found->second;
+                    if(method.fields.size()>1||(method.fields.size()==1&&(method.fields[0].type!=field.type||method.fields[0].element!=field.element))){valid=false;break;}
+                    ++positive;
+                }else if(notify=="None")++negative;else{valid=false;break;}
+            }
+            if(valid&&positive>=4&&negative>=4)notifyCandidates.push_back(offset);
+        }
+        l_.propertyRepNotify=notifyCandidates.size()==1?notifyCandidates.front():-1;
+        // Replication conditions are accepted only against decoded FRepLayout
+        // parent records, with several nonzero/distinct values to exclude padding.
+        std::vector<std::int64_t> conditionCandidates;
+        if(runtimeNetwork.propertyConditions.size()>=4)for(auto offset=l_.propFlags+8;offset<l_.propOffset+4;++offset){
+            if(offset==l_.propertyRepIndex||offset==l_.propertyRepIndex+1)continue;
+            bool valid=true;std::set<unsigned> distinct;
+            for(const auto& item:runtimeNetwork.propertyConditions){std::uint8_t condition=0;
+                if(item.second>32||!read(item.first,offset,condition)||condition!=item.second){valid=false;break;}distinct.insert(condition);}
+            if(valid&&distinct.size()>=2)conditionCandidates.push_back(offset);
+        }
+        l_.propertyRepCondition=conditionCandidates.size()==1?conditionCandidates.front():-1;
+        // RPC service IDs are unrelated to FieldNetIndex. Infer only when the
+        // NetRequest/NetResponse flags supply independent service/nonservice samples.
+        std::vector<std::int64_t> rpcCandidates,responseCandidates;
+        for(auto offset=l_.functionParmsSize+2;offset+4<l_.functionNative;offset+=2){
+            if(offset==l_.functionFlags||offset==l_.functionFlags+2)continue;
+            bool valid=true;unsigned services=0,ordinary=0;std::set<unsigned> ids;
+            for(const auto& type:types)if(type.kind=="function"&&type.flags){
+                std::uint16_t id=0,response=0;if(!read(type.address,offset,id)||!read(type.address,offset+2,response)){valid=false;break;}
+                const bool service=(*type.flags&0x1100u)!=0;
+                if(service){if(!id){valid=false;break;}++services;ids.insert(id);}
+                else{if(id||response){valid=false;break;}++ordinary;}
+            }
+            if(valid&&services>=4&&ordinary>=8&&ids.size()>=2){rpcCandidates.push_back(offset);responseCandidates.push_back(offset+2);}
+        }
+        l_.functionRpcId=rpcCandidates.size()==1?rpcCandidates.front():-1;
+        l_.functionRpcResponseId=responseCandidates.size()==1?responseCandidates.front():-1;
+        for(auto& type:types){
+            type.rpcId.reset();type.rpcResponseId.reset();
+            if(type.kind=="function"&&l_.functionRpcId>=0){std::uint16_t id=0,response=0;
+                if(read(type.address,l_.functionRpcId,id)&&read(type.address,l_.functionRpcResponseId,response)){type.rpcId=id;type.rpcResponseId=response;}}
+            for(auto& field:type.fields){field.repIndex.reset();field.repCondition.reset();field.repNotify.clear();
+                if(!(field.flags&0x20))continue;
+                std::uint16_t index=0;std::uint8_t condition=0;
+                if(l_.propertyRepIndex>=0&&read(field.address,l_.propertyRepIndex,index))field.repIndex=index;
+                if(l_.propertyRepCondition>=0&&read(field.address,l_.propertyRepCondition,condition))field.repCondition=condition;
+                if(l_.propertyRepNotify>=0&&(field.flags&0x100000000ull))field.repNotify=name(field.address,l_.propertyRepNotify);
+            }
+        }
+        for(const auto& evidence:std::vector<std::pair<std::string,std::size_t>>{
+            {"function_rpc_id_offset/function_rpc_response_id_offset",rpcCandidates.size()},
+            {"property_rep_index_offset",candidates.size()},{"property_rep_condition_offset",conditionCandidates.size()},
+            {"property_rep_notify_offset",notifyCandidates.size()}})
+            if(evidence.second!=1)optionalUnresolved.push_back(evidence.first+": "+std::to_string(evidence.second)+
+                " independently verified candidates; insufficient evidence or ambiguity; metadata skipped");
     }
     void collectClassNetworkTables() {
         classNetworkTables.clear();
@@ -1085,6 +1492,7 @@ public:
         else if(config_.number("sdk_live_capture",0))stateText.insert(stateText.find('\n')+1,
             "  \"capture_timeout_seconds\": "+std::to_string(config_.number("sdk_timeout_seconds",600))+",\n");
         std::ostringstream offsets;
+        offsets<<"  "<<processEvent.json()<<",\n";
         if(networkScanProgress){
             const auto& progress=*networkScanProgress;
             offsets<<"  \"network_scan_progress\": {\"roots\":"<<progress.roots<<",\"nodes\":"<<progress.nodes
@@ -1108,8 +1516,16 @@ public:
         offsets<<"  \"property_layout_inferred\": "<<(propertyLayoutInferred_?"true":"false")<<",\n"
                <<"  \"field_layout\": {\"class\":"<<l_.fieldClass<<",\"next\":"<<l_.fieldNext<<",\"name\":"<<l_.fieldName
                <<",\"array_dim\":"<<l_.propArray<<",\"element_size\":"<<l_.propElement<<",\"flags\":"<<l_.propFlags<<",\"offset\":"<<l_.propOffset<<"},\n";
+        offsets<<"  \"function_layout_required\": "<<(functionObjectCount_?"true":"false")<<",\n"
+               <<"  \"function_layout_verified\": "<<(functionLayoutVerified_?"true":"false")<<",\n"
+               <<"  \"function_layout_inferred\": "<<(functionLayoutInferred_?"true":"false")<<",\n"
+               <<"  \"function_layout\": {\"flags\":"<<l_.functionFlags<<",\"parameter_size\":"<<l_.functionParmsSize
+               <<",\"native\":"<<l_.functionNative<<",\"samples\":"<<functionLayoutSamples_<<"},\n"
+               <<"  \"function_layout_error\": "<<(functionLayoutFailure_.empty()?"null":quote(functionLayoutFailure_))<<",\n"
+               <<"  \"function_layout_evidence\": "<<array(functionLayoutEvidence_)<<",\n";
         stateText.insert(stateText.find('\n')+1,offsets.str());
         stateText.insert(stateText.find('\n')+1,"  \"phase\": "+quote(progressPhase)+",\n  \"progress_done\": "+std::to_string(progressDone)+",\n  \"progress_total\": "+std::to_string(progressTotal)+",\n");
+        if(ok)save(out/"offsets.json",stateText);
         save(out/"dump_state.json.tmp",stateText);
         // Windows readers may omit FILE_SHARE_DELETE. Their short-lived read
         // handle must not abort a capture which is publishing a checkpoint.

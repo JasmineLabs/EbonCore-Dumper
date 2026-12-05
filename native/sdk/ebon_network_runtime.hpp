@@ -16,6 +16,7 @@ struct NetworkRuntimeCacheRecord {
 struct NetworkLayoutStorage {
     std::uint64_t parents=0,commands=0;
     unsigned parentCount=0,commandCount=0,parentStride=0,commandStride=0;
+    std::map<std::uint64_t,unsigned> conditions;
 };
 struct NetworkScanLimits {
     std::size_t maxNodes=32768,maxQueuedNodes=65536,maxBytes=16*1024*1024,maxTraversalBytes=64*1024*1024;
@@ -28,6 +29,7 @@ struct NetworkScanProgress {
 struct NetworkRuntimeResult {
     std::vector<std::string> caches,layouts;
     std::vector<NetworkRuntimeCacheRecord> cacheRecords;
+    std::map<std::uint64_t,unsigned> propertyConditions;
     std::vector<std::pair<std::uint64_t,std::vector<std::uint8_t>>> blocks;
     std::size_t nodes=0,roots=0,bytes=0,traversalBytes=0,layoutProbes=0,readFailures=0,incompleteRecords=0;
     bool graphRetained=true;
@@ -165,7 +167,9 @@ public:
                     if(valid&&handles){
                         unsigned ownerOffset=0;
                         for(;ownerOffset+8<=header.size();ownerOffset+=8){std::uint64_t p=0;std::memcpy(&p,header.data()+ownerOffset,8);if(p==ownerAddress)break;}
-                        if(storage)*storage={parents,commands,(unsigned)parentCount,(unsigned)commandCount,parentStride,cmdStride};
+                        if(storage){*storage={parents,commands,(unsigned)parentCount,(unsigned)commandCount,parentStride,cmdStride,{}};
+                            for(int p=0;p<parentCount;++p)storage->conditions[top[p]->address]=value<std::uint8_t>(parents+(std::uint64_t)p*parentStride+32);
+                        }
                         return "{\"kind\":\"rep_layout\",\"class\":"+quote(cls.path)+",\"address\":"+quote(hex(address))+",\"owner_pointer_address\":"+quote(hex(address+ownerOffset))+",\"header_bytes\":"+raw(address,512)+",\"parents_offset\":"+std::to_string(offset)+",\"parent_stride\":"+std::to_string(parentStride)+",\"parent_ranges_offset\":"+std::to_string(rangesOffset)+",\"command_stride\":"+std::to_string(cmdStride)+",\"parents\":["+parentRows+"],\"commands\":["+commandRows+"],\"validation\":\"runtime_cross_checked\"}";
                     }
                 }
@@ -287,7 +291,13 @@ public:
                             // Only publish a record after its exact header,
                             // Parents and Cmds can all be replayed offline.
                             if(capture(address,512)&&capture(storage.parents,storage.parentCount*storage.parentStride)&&
-                               capture(storage.commands,storage.commandCount*storage.commandStride))result.layouts.push_back(layout);
+                               capture(storage.commands,storage.commandCount*storage.commandStride)){
+                                result.layouts.push_back(layout);
+                                for(const auto& item:storage.conditions){const auto found=result.propertyConditions.find(item.first);
+                                    if(found==result.propertyConditions.end())result.propertyConditions.insert(item);
+                                    else if(found->second!=item.second)found->second=256;
+                                }
+                            }
                             else ++result.incompleteRecords;
                             break;
                         }

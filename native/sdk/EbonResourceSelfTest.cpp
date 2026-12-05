@@ -45,6 +45,7 @@ void testRpcSamplerBinding(const std::filesystem::path& output) {
     ebon::Config config;config.values={{"game_rpc_sample_capture","1"},{"exe_sha256","fixture"},
         {"process_event_vtable_index","76"},{"process_event_rva",ebon::hex(root-module.base)}};
     ebon::Reflection reflection(memory,config,module);reflection.moduleSha256="fixture";
+    reflection.processEvent={76,root-module.base,root-module.base,0,true,"fixture"};
     std::string rootTable="{\"object\":\"/Script/CoreUObject.Default__Object\",\"entries\":[";
     for(unsigned i=0;i<=76;++i){if(i)rootTable+=',';rootTable+=i==76?ebon::quote(ebon::hex(root-module.base)):"null";}
     reflection.runtimeVtables.push_back(rootTable+"]}");
@@ -124,10 +125,11 @@ void testRpcSamplerBinding(const std::filesystem::path& output) {
                 "failed binding lost its actual target diagnostics");
     }
     config.values["process_event_playerstate_rva"]=ebon::hex(derived-module.base);
+    reflection.processEvent.playerRva=derived-module.base;
     {
-        auto bad=config;bad.values["process_event_rva"]=ebon::hex(derived-module.base);
+        auto bad=config;auto invalidReflection=reflection;invalidReflection.processEvent.rva=derived-module.base;
         ebon::rpc_samples::Capture rejected;
-        require(!rejected.install(memory,reflection,bad,module,output/"rpc-root-rejected",status)&&
+        require(!rejected.install(memory,invalidReflection,bad,module,output/"rpc-root-rejected",status)&&
                 status=="process_event_root_vtable_mismatch"&&table[76]==derived,
                 "PlayerState override bypassed root UObject binding verification");
     }

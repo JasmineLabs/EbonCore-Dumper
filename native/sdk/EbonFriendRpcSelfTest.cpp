@@ -45,6 +45,7 @@ int wmain(int argc,wchar_t** argv){
             {"game_rpc_sample_limit","4"},{"game_rpc_sample_candidate_msg_id","999"}};
         config.values["game_rpc_sample_window_seconds"]="1";
         ebon::Reflection reflection(memory,config,module);reflection.moduleSha256="fixture";
+        reflection.processEvent={76,eventRva,eventRva,0,true,"fixture"};
         std::string rootTable="{\"object\":\"/Script/CoreUObject.Default__Object\",\"entries\":[";
         for(unsigned i=0;i<=76;++i){if(i)rootTable+=',';rootTable+=i==76?ebon::quote(ebon::hex(eventRva)):"null";}
         reflection.runtimeVtables={rootTable+"]}"};
@@ -84,8 +85,8 @@ int wmain(int argc,wchar_t** argv){
         cdo.name="Default__HTPlayerState";cdo.path="/Script/HTGame.Default__HTPlayerState";reflection.objects={cdo};
         std::string status;
         {
-            auto bad=config;bad.values["exe_sha256"]="wrong";ebon::rpc_samples::Capture rejected;
-            require(!rejected.install(memory,reflection,bad,module,out/"rejected",status)&&status=="profile_hash_mismatch"&&
+            auto bad=config;auto unverified=reflection;unverified.processEvent.verified=false;ebon::rpc_samples::Capture rejected;
+            require(!rejected.install(memory,unverified,bad,module,out/"rejected",status)&&status=="process_event_unverified"&&
                 table[76]==reinterpret_cast<std::uint64_t>(&processEvent)&&clientFunction[27]==reinterpret_cast<std::uint64_t>(&native),
                 "hash mismatch modified a target");
         }

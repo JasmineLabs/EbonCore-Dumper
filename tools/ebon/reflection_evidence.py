@@ -30,16 +30,7 @@ def replay_alignments(source, state, owners):
         width=evidence.get('alignment_width')
         rows=evidence.get('types',[])
     else:
-        path=source/'network_evidence.json'
-        if not path.is_file():return {}
-        # This layout is restricted to the existing version-bound target profile.
-        profile_path=Path(__file__).resolve().parents[2]/'profiles'/'nte-sdk-runtime.json'
-        profile=json.loads(profile_path.read_text(encoding='utf-8'))
-        if expected!=profile.get('module_sha256'):return {}
-        evidence=json.loads(path.read_text(encoding='utf-8'))
-        if evidence.get('format')!='EbonNetworkEvidence-v1':raise CodegenError('Invalid legacy reflection header evidence')
-        size_offset=88;offset=92;width=2
-        rows=evidence.get('classes',[])
+        return {}
     if any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=4096 for v in (size_offset,offset)) or width not in (2,4):
         raise CodegenError('Invalid reflection evidence offsets/width')
     types={o['path']:o for o in owners}

@@ -28,9 +28,11 @@ from tools.ebon.feature_capture import audit_feature_capture
 from tools.ebon.battle_assets import export_battle_assets, _package, package_file_patterns
 from tools.ebon.gameplay_audit import audit_gameplay_captures
 from tools.ebon.character_capture import audit_character_captures
+from tools.ebon.character_roster import export_character_roster
 from tools.ebon.character_request import request_character
 from tools.ebon.sdk_merge import merge_sdk_captures
-from tools.ebon.profile_update import prepare_profile_update
+from tools.ebon.config import load_profile
+from tools.ebon.outputs import prune_outputs
 from tools.ebon.gameplay_case import export_gameplay_case, verify_gameplay_case
 from tools.ebon.build_diff import compare_client_builds
 from tools.ebon.gameplay_audit import MAX_RECORD, _json
@@ -270,11 +272,17 @@ def capture_sdk(executable: Path, pid: int, profile: Path, dump: Path, sdk: Path
     if dump.exists() and any(dump.iterdir()):
         raise CodegenError(f"dump output must be a new or empty directory: {dump}")
     command = [str(executable), "--pid", str(pid), "--profile", str(profile), "--out", str(dump)]
+    reflection_root = PROJECT_ROOT / 'out/reflection'
+    if dump.resolve().parent == reflection_root.resolve():
+        prune_outputs(reflection_root, keep=2, protected=(dump,))
     completed = subprocess.run(command, check=False)
+    if dump.resolve().parent == reflection_root.resolve():
+        prune_outputs(reflection_root, protected=(dump,))
     if completed.returncode:
         return completed.returncode
     if sdk is not None:
-        result = generate_cpp_sdk(dump, sdk)
+        from tools.ebon.sdk_publish import publish_cpp_sdk
+        result = publish_cpp_sdk(dump, sdk)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -295,6 +303,7 @@ def inject_and_dump(
     wait_network_version: bool = False,
     network_version_wait_seconds: float = 600.0,
     use_hotkey_publisher: bool = False,
+    protected_captures=(),
 ) -> int:
     if wait_aes and (not math.isfinite(aes_wait_seconds) or aes_wait_seconds <= 0):
         raise CodegenError("AES wait timeout must be positive and finite")
@@ -325,7 +334,13 @@ def inject_and_dump(
         command.extend(["--log", str(log_path)])
     if injector_args:
         command.extend(injector_args)
+    reflection_root = PROJECT_ROOT / 'out/reflection'
+    protected = (dump, *protected_captures)
+    if dump.resolve().parent == reflection_root.resolve():
+        prune_outputs(reflection_root, keep=2, protected=protected)
     completed = subprocess.run(command, check=False)
+    if dump.resolve().parent == reflection_root.resolve():
+        prune_outputs(reflection_root, protected=protected)
     if completed.returncode:
         return completed.returncode
     # AES has an independent worker; an AES-only run must not wait for F5.
@@ -352,8 +367,11 @@ def inject_and_dump(
         body = wait_for_sdk_body(dump)
         print(f"C++ SDK ready: {body['sdk_output']}", flush=True)
     elif sdk is not None:
-        result = generate_cpp_sdk(dump, sdk)
+        from tools.ebon.sdk_publish import publish_cpp_sdk
+        result = publish_cpp_sdk(dump, sdk)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    if dump.resolve().parent == reflection_root.resolve():
+        prune_outputs(reflection_root, protected=protected)
     return 0 if aes_state is None or aes_state.get("success") else 1
 
 
@@ -385,15 +403,11 @@ def wait_for_sdk_body(dump: Path, timeout: float = 600.0) -> dict:
 
 def _uses_sdk_hotkey(profile: Path) -> bool:
     try:
-        for line in profile.read_text(encoding="utf-8-sig").splitlines():
-            key, separator, value = line.strip().partition("=")
-            if separator and key.strip() == "sdk_hotkey":
-                return int(value.strip(), 0) != 0
+        return int(load_profile(profile).get('sdk_hotkey', '1'), 0) != 0
     except OSError:
-        return True  # The injector reports missing/unreadable profiles.
+        return True
     except ValueError as error:
-        raise CodegenError("invalid integer profile key: sdk_hotkey") from error
-    return True
+        raise CodegenError('invalid profile: ' + str(error)) from error
 
 
 def wait_for_aes(dump: Path, timeout: float = 180.0) -> dict:
@@ -509,7 +523,7 @@ def wait_for_network_version(capture: Path, timeout: float = 600.0) -> dict:
         if version['verified']:
             print(f"NetworkVersion: {version['value']} (0x{version['value']:08x})",flush=True)
             return version
-        if version['status'] in {'unsupported_profile','disabled','profile_mismatch','invalid_binding'}:
+        if version['status'] in {'unsupported_profile','disabled','profile_mismatch','invalid_binding','signature_not_found','ambiguous_binding'}:
             raise CodegenError("NetworkVersion cannot be observed: "+version['status'])
         time.sleep(0.25)
     raise CodegenError(f"NetworkVersion not initialized/observed within {timeout:g} seconds; no guessed value was exported")
@@ -518,15 +532,22 @@ def wait_for_network_version(capture: Path, timeout: float = 600.0) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ebon-dumper")
     commands = parser.add_subparsers(dest="command", required=True)
-    update = commands.add_parser("prepare-profile-update", help="bind a new executable hash and clear stale addresses; runtime validation remains required")
-    update.add_argument("--exe", required=True)
-    update.add_argument("--profile", required=True, help="previous version's layout template")
-    update.add_argument("--out", required=True, help="new profile outside the client installation")
+    commands.add_parser("prune-outputs", help="保留最近三次反射采集，跳过活动目录")
     character_request = commands.add_parser("capture-character", help="load, export and audit a table-selected player class using an initialized opt-in dumper")
     character_request.add_argument("--capture", required=True, help="root directory of the initialized character-loader capture")
     character_request.add_argument("--source", required=True, help="finished F10 resource directory containing DT_Character")
     character_request.add_argument("--character", required=True, help="exact character ID, key or generated class path")
     character_request.add_argument("--timeout", type=float, default=1200)
+    roster = commands.add_parser("export-character-roster", help="离线导出角色蓝图、能力、武器和逐角色补采目标")
+    roster.add_argument("--capture", action="append", default=[], help="已结束的 F10 resources/res_N 目录，可重复传入")
+    roster.add_argument("--network-capture", action="append", default=[], help="含网络证据的同构建反射目录，可重复传入")
+    assets = roster.add_mutually_exclusive_group()
+    assets.add_argument("--packages", help="已有 FModel / CUE4Parse JSON 导出目录")
+    assets.add_argument("--content", help="含基础包与更新包的 HT/Content 安装目录")
+    roster.add_argument("--reader", help="配合 --content 使用的 EbonCharacterPackages.dll")
+    roster.add_argument("--usmap", help="与安装版本匹配的无版本属性映射文件")
+    roster.add_argument("--package-index", help="可选的 UTF-8 包路径清单，匹配结果单独记录")
+    roster.add_argument("--out", required=True, help="保存 roster.json、数据表及已解码包的新目录")
     character_audit = commands.add_parser("audit-character", help="check one character's actual configuration and exact replication layouts")
     character_audit.add_argument("--capture", required=True, action="append", help="finished F10 resources/res_N directory")
     character_audit.add_argument("--character", required=True, help="DT_Character row ID, blueprint key or exact generated class path")
@@ -629,14 +650,15 @@ def main(argv: list[str] | None = None) -> int:
     capture = commands.add_parser("capture-sdk", help="capture reflection and optionally generate C++ metadata")
     capture.add_argument("--exe", default="build/EbonDumper.exe", help="native read-only dumper executable")
     capture.add_argument("--pid", type=int, required=True, help="target process ID")
-    capture.add_argument("--profile", required=True, help="version-bound UE profile")
+    capture.add_argument("--profile", required=True, help="version-independent UE profile with optional sibling overrides")
     capture.add_argument("--dump-out", required=True, help="new reflection capture directory")
     capture.add_argument("--sdk-out", help="optional separate SDK output directory")
     inject = commands.add_parser("inject-and-dump", help="watch for game launch, inject before ACE, and capture reflection")
+    inject.add_argument("--mode", choices=("default", "sdk", "aes", "gameplay", "friend", "character"), default="default")
     inject.add_argument("--injector", default="build/EbonDebugInject.exe", help="early injector executable")
     inject.add_argument("--dumper", default="build/EbonDumper.dll", help="internal dumper DLL")
     inject.add_argument("--game", default="HTGame.exe", help="game process name")
-    inject.add_argument("--profile", default="profiles/nte-ue5.ini", help="version-bound UE profile")
+    inject.add_argument("--profile", default="profiles/nte-ue5.ini", help="version-independent UE profile with optional sibling overrides")
     inject.add_argument("--dump-out", "--out", help="new reflection capture directory (default: timestamped out/reflection directory)")
     inject.add_argument("--sdk-out", help="optional separate SDK output directory")
     inject.add_argument("--no-sdk", action="store_true", help="capture reflection without generating C++ headers")
@@ -674,9 +696,8 @@ def main(argv: list[str] | None = None) -> int:
                                            after_profile=args.after_profile, include_runtime=args.runtime_network)
             _write_report(args.out, result, (args.before, args.after, args.before_resources, args.after_resources))
             return 0
-        if args.command == "prepare-profile-update":
-            result = prepare_profile_update(Path(args.exe), Path(args.profile), Path(args.out))
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "prune-outputs":
+            print(json.dumps(prune_outputs(PROJECT_ROOT / 'out/reflection'), ensure_ascii=False, indent=2))
             return 0
         if args.command == "merge-sdk-captures":
             result=merge_sdk_captures(args.capture,args.out,args.scene)
@@ -685,6 +706,14 @@ def main(argv: list[str] | None = None) -> int:
             result = request_character(Path(args.capture), Path(args.source), args.character, timeout=args.timeout)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["success"] else 1
+        if args.command == "export-character-roster":
+            try:
+                result = export_character_roster(args.out, captures=args.capture, network=args.network_capture,
+                    exports=args.packages, content=args.content, reader=args.reader, usmap=args.usmap, package_index=args.package_index)
+            except (ValueError, TypeError, KeyError) as error:
+                raise CodegenError(f"character roster: {error}") from error
+            print(json.dumps(dict(report=str(Path(args.out).resolve() / "roster.json"), **result["summary"]), ensure_ascii=False))
+            return 0
         if args.command == "audit-character":
             sources = [Path(c).resolve() for c in args.capture]
             output = Path(args.out).resolve() if args.out else None
@@ -786,7 +815,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.format == "metadata" and (args.network_capture or args.extra_network_capture or args.symbol_baseline):
                 raise CodegenError("network and symbol options require --format cpp")
             if args.format == "cpp":
-                result = generate_cpp_sdk(args.dump, args.out, network_capture=args.network_capture,
+                from tools.ebon.sdk_publish import publish_cpp_sdk
+                result = publish_cpp_sdk(args.dump, args.out, network_capture=args.network_capture,
                                           extra_network_captures=args.extra_network_capture,symbol_baseline=args.symbol_baseline)
             else:
                 result = generate_sdk(args.dump, args.out)
@@ -819,6 +849,11 @@ def main(argv: list[str] | None = None) -> int:
                 sdk_out,
             )
         if args.command == "inject-and-dump":
+            if args.mode not in {'default', 'sdk'}:
+                args.profile = str(PROJECT_ROOT / 'profiles' / ('nte-ue5-' + args.mode + '.ini'))
+                args.no_sdk = True
+            if args.mode == 'aes':
+                args.wait_aes = True
             capture_name = "injected_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + str(os.getpid())
             capture_out = Path(args.dump_out).resolve() if args.dump_out else PROJECT_ROOT / "out" / "reflection" / capture_name
             publisher_mode = not args.no_sdk and not args.sdk_out and _uses_sdk_hotkey(Path(args.profile).resolve())
@@ -827,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.sdk_out:
                 sdk_out = Path(args.sdk_out).resolve()
             else:
-                sdk_out = PROJECT_ROOT / "out" / "sdk" / ("cpp_" + capture_out.name)
+                sdk_out = PROJECT_ROOT / "out" / "sdk" / "CppSDK"
             native_args = []
             if not 0 <= args.capture_delay <= 300:
                 raise CodegenError("capture-delay must be in 0..300 seconds")

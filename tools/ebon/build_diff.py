@@ -7,7 +7,7 @@ import re
 from .gameplay_audit import _json, _rows
 from .gameplay_case import _compare_rows, observed_network, selected_resources
 from .network_version import checked_network_version
-from .profile_update import _profile_values
+from .config import load_profile
 from .sdk_codegen import CodegenError
 
 
@@ -66,9 +66,7 @@ def _runtime_records(network, kind):
 
 
 def _requirements(after, profile, network):
-    values = _profile_values(Path(profile).read_text(encoding="utf-8-sig")) if profile else {}
-    if values and values.get("exe_sha256", "").lower() != after["build"]:
-        raise CodegenError("new profile does not match the after snapshot")
+    values = load_profile(profile) if profile else {}
     return {
         "reflection": "verified",
         "network_version": "observed" if after["network_version"]["verified"] else "not_observed",

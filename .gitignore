@@ -1,6 +1,7 @@
 # 原生构建产物
 build/
 build-*/
+profiles/.versions/
 obj/
 *.obj
 *.exe
@@ -58,3 +59,6 @@ aes_key*.txt
 htmlcov/
 dist/
 *.egg-info/
+
+/profiles/.current_build.ini
+/profiles/.current_build.ini.tmp.*

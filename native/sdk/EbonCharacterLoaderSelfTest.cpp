@@ -70,6 +70,7 @@ int run(){
     makeObject=reinterpret_cast<std::uint64_t>(make.data());loadObject=reinterpret_cast<std::uint64_t>(load.data());
     make[27]=reinterpret_cast<std::uint64_t>(&nativeMake);load[27]=reinterpret_cast<std::uint64_t>(&nativeLoad);
     ebon::InProcessReader memory;ebon::Reflection reflection(memory,config,module);reflection.moduleSha256=config.text("exe_sha256");
+    reflection.processEvent={76,reinterpret_cast<std::uint64_t>(&event)-base,0,0,true,"fixture"};
     const std::string owner="/Script/Engine.KismetSystemLibrary";
     const auto object=[&](int index,std::uint64_t address,const std::string& path){
         reflection.objects.push_back({index,address,0x100000,path.substr(path.rfind('.')+1),"synthetic",path});
@@ -90,8 +91,8 @@ int run(){
     reflection.types={maker,loader,soft,top};
     ebon::character_loader::Loader capture(config);std::string error;
     require(capture.bind(memory,reflection,config,module,error),error.c_str());
-    auto bad=config;bad.values["character_make_path_prefix"]=std::string(32,'0');
-    ebon::character_loader::Loader invalid(bad);require(!invalid.bind(memory,reflection,bad,module,error),"changed function bytes were accepted");
+    auto bad=config;auto unverified=reflection;unverified.processEvent.verified=false;
+    ebon::character_loader::Loader invalid(bad);require(!invalid.bind(memory,unverified,bad,module,error),"unverified ProcessEvent was accepted");
     std::uint64_t rejected=0;
     require(!invalid.load("/Game/Blueprints/Character/Player/Test.Test_C",10,rejected,error)&&calls==0,
             "failed binding retained an executable loader");

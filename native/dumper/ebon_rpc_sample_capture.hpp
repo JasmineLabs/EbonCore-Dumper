@@ -284,10 +284,10 @@ class Capture {
         const auto readOffset=[&](const char* key){const auto n=config.number(key,-1);if(n<0||n>512||(n&7))throw std::runtime_error("invalid native frame offset: "+std::string(key));return (std::int32_t)n;};
         nativeFrame_={readOffset("game_rpc_frame_node_offset"),readOffset("game_rpc_frame_object_offset"),readOffset("game_rpc_frame_code_offset"),
                       readOffset("game_rpc_frame_locals_offset"),readOffset("game_rpc_frame_current_function_offset")};
-        const auto nativeOffset=config.number("function_native_offset",-1);
+        const auto nativeOffset=reflection.layout().functionNative;
         if(nativeOffset<0||nativeOffset>512||(nativeOffset&7)){nativeBindingStatus_="native_offset_invalid";return;}
         const auto bind=[&](const Type* t,const char* key,ProcessEvent replacement,ProcessEvent& original){
-            const auto rva=config.number(key,-1);std::uint64_t actual=0;
+            (void)key;const auto rva=t&&t->nativeRva?(std::int64_t)*t->nativeRva:-1;std::uint64_t actual=0;
             if(!t||!t->nativeRva||rva<0||(std::uint64_t)rva>=module.size||*t->nativeRva!=(std::uint64_t)rva||
                !memory.executable(module.base+rva)||!memory.get(t->address+nativeOffset,actual)||actual!=module.base+rva)return false;
             auto* slot=reinterpret_cast<PVOID volatile*>(t->address+nativeOffset);DWORD protection=0;
@@ -370,16 +370,17 @@ class Capture {
         bindingDiagnostics_="[]";
         if(!config.number("game_rpc_sample_capture",0)){status="disabled";return false;}
         if(installed_){status=lastStatus_;return true;}
-        if(config.text("exe_sha256")!=reflection.moduleSha256){status="profile_hash_mismatch";return false;}
+        if(!reflection.processEvent.verified){status="process_event_unverified";return false;}
         moduleSha256_=reflection.moduleSha256;
         friendOnly_=config.number("game_rpc_sample_friend_only",0)!=0;
-        const auto index=config.number("process_event_vtable_index",-1);const auto rvaText=config.text("process_event_rva");
+        const auto index=reflection.processEvent.index;const auto rvaText=ebon::hex(reflection.processEvent.rva);
         if(index<0||index>255||rvaText.empty()){status="process_event_binding_missing";return false;}
         std::uint64_t rva=0,playerRva=0;try{
             rva=std::stoull(rvaText,nullptr,0);
-            playerRva=std::stoull(config.text("process_event_playerstate_rva",rvaText),nullptr,0);
+            playerRva=reflection.processEvent.playerRva;
+            if(!playerRva){status="playerstate_process_event_unverified";return false;}
         }catch(...){status="process_event_rva_invalid";return false;}
-        if(!module.base||rva>=module.size||playerRva>=module.size||!memory.executable(module.base+rva)||
+        if(!moduleSectionContains(memory,module,module.base+rva,1,true)||!moduleSectionContains(memory,module,module.base+playerRva,1,true)||!memory.executable(module.base+rva)||
            !memory.executable(module.base+playerRva)){status="process_event_target_unavailable";return false;}
         rootProcessEvent_=module.base+rva;processEvent_=module.base+playerRva;vtableIndex_=(unsigned)index;
         if(!processEventSlotMatches(reflection,(unsigned)index,quote(ebon::hex(rva)))){status="process_event_root_vtable_mismatch";return false;}

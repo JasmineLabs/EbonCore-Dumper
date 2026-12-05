@@ -87,9 +87,9 @@ class FriendCaptureControlTests(unittest.TestCase):
 
     def test_focused_profile_retains_the_reviewed_metadata_and_rpc_bindings(self):
         root = Path(__file__).resolve().parents[1]
+        from tools.ebon.config import load_profile
         def read_profile(name):
-            return dict(line.split('=', 1) for line in (root / 'profiles' / name).read_text().splitlines()
-                        if '=' in line and not line.startswith('#'))
+            return load_profile(root / 'profiles' / name)
         profile = read_profile('nte-ue5-friend.ini')
         reviewed = read_profile('nte-ue5-gameplay.ini')
         for key, value in reviewed.items():

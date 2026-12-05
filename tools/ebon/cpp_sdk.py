@@ -436,22 +436,27 @@ def generate_cpp_sdk(dump_dir, output_dir, runtime_profile=None, network_capture
                 target=by_path.get(row['path'])
                 if target and row['path'] in checked and layout_signature(row)==layout_signature(target) and target.get('alignment')==row['alignment']:
                     alignment_evidence[row['path']]=checked[row['path']]
-    profile_path=Path(runtime_profile) if runtime_profile else Path(__file__).resolve().parents[2]/'profiles'/'nte-sdk-runtime.json'
-    if profile_path.is_file():
-        profile=json.loads(profile_path.read_text(encoding='utf-8'))
-        if profile.get('module_sha256')==(state.get('build') or {}).get('sha256'):
-            for table in state.get('runtime_vtables',[]):
-                index=int(profile['process_event_vtable_index'])
-                if table['object']=='/Script/CoreUObject.Default__Object' and (index>=len(table['entries']) or table['entries'][index]!=profile['process_event_rva']):
-                    raise CodegenError('Captured ProcessEvent slot does not match the runtime profile')
-            state['process_event_vtable_index']=int(profile['process_event_vtable_index'])
-            state['process_event_rva']=profile['process_event_rva']
-            verified=profile.get('runtime_layout',{})
-            existing=state.get('runtime_layout',{})
-            if any(key in existing and existing[key]!=value for key,value in verified.items()):
-                raise CodegenError('Runtime lifecycle layout differs from the version-bound profile')
-            state['runtime_layout']={**existing,**verified}
-        elif runtime_profile:raise CodegenError('Runtime profile does not match the captured module SHA-256')
+    # The capture owns runtime layouts and ProcessEvent evidence. The current
+    # cache is only a same-build fallback and still requires matching vtable data.
+    from .config import current_build
+    cache_path = Path(runtime_profile) if runtime_profile else Path(__file__).resolve().parents[2]/'profiles'/'.current_build.ini'
+    if not state.get('process_event_verified') and cache_path.is_file():
+        profile = current_build(cache_path, (state.get('build') or {}).get('sha256'))
+        if profile.get('process_event_verified') == '1' and all(profile.get(key) for key in ('process_event_vtable_index', 'process_event_rva')):
+            state['process_event_vtable_index'] = int(profile['process_event_vtable_index'], 0)
+            state['process_event_rva'] = profile['process_event_rva']
+            state['process_event_verified'] = True
+        elif runtime_profile and not profile:
+            raise CodegenError('Runtime cache does not match the captured module SHA-256')
+    if state.get('process_event_verified'):
+        index = state.get('process_event_vtable_index')
+        tables = [table for table in state.get('runtime_vtables', []) if table.get('object') == '/Script/CoreUObject.Default__Object']
+        if (not isinstance(index, int) or isinstance(index, bool) or not 40 <= index <= 120 or len(tables) != 1
+                or index >= len(tables[0]['entries']) or tables[0]['entries'][index] != state.get('process_event_rva')):
+            raise CodegenError('Captured ProcessEvent slot does not match validated runtime binding')
+    else:
+        state.pop('process_event_vtable_index', None)
+        state.pop('process_event_rva', None)
     generator=Generator(state,owners);files=generator.generate()
     files.update(runtime_files(state))
     network_source=Path(network_capture).resolve() if network_capture else source

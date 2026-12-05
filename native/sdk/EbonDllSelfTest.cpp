@@ -9,7 +9,7 @@ template<class T> static void put(std::uint64_t address,T value) {
     std::memcpy(reinterpret_cast<void*>(address),&value,sizeof(value));
 }
 
-static void makeFixture(std::vector<std::uint8_t>& storage) {
+static void makeFixture(std::vector<std::uint8_t>& storage,bool functions=false,bool shifted=false,bool ambiguous=false) {
     const auto base=reinterpret_cast<std::uint64_t>(storage.data());
     const auto g=reinterpret_cast<std::uint64_t>(globals.data());
     const auto pool=g+0x200,array=g+0x300,vtable=g+0x800;
@@ -17,7 +17,9 @@ static void makeFixture(std::vector<std::uint8_t>& storage) {
     const auto fieldClass=base+0x30000,field=base+0x31000;
     const auto cls=base+0x40000,str=base+0x40100,fn=base+0x40200;
     const auto en=base+0x40300,example=base+0x40400,actor=base+0x40500;
-    const std::vector<std::string> strings={"None","ByteProperty","IntProperty","BoolProperty","ScriptStruct","Class","Function","Enum","EExample","FExample","Actor","Health","Visible","Extra"};
+    std::vector<std::string> strings={"None","ByteProperty","IntProperty","BoolProperty","ScriptStruct","Class","Function","Enum","EExample","FExample","Actor","Health","Visible","Extra"};
+    if(functions){strings.push_back("Struct");strings.push_back("Value");strings.push_back("ReturnValue");
+        for(unsigned i=0;i<16;++i)strings.push_back("Call"+std::to_string(i));}
     std::map<std::string,std::uint32_t> ids;
     std::uint32_t cursor=0;
     for(const auto& text:strings){
@@ -42,13 +44,46 @@ static void makeFixture(std::vector<std::uint8_t>& storage) {
     put(fieldClass,ids["IntProperty"]);put(field+8,fieldClass);
     put(field+40,ids["Health"]);put(field+56,std::int32_t(1));
     put(field+60,std::int32_t(4));put(field+76,std::int32_t(0));
+    if(functions){
+        const auto structClass=base+0x40600;
+        const std::int32_t first=shifted?184:176,last=first+48;
+        put(items+6*24,structClass);put(structClass,vtable);put(structClass+12,std::int32_t(6));
+        put(structClass+16,cls);put(structClass+24,ids["Struct"]);put(structClass+88,first);
+        put(fn+64,structClass);put(fn+88,last);put(actor+16,cls);
+        for(unsigned i=0;i<16;++i){
+            const auto address=base+0x50000+i*0x100,property=base+0x60000+i*0x200;
+            const auto kind=i%4;const auto size=kind==0?0:kind==1?4:kind==2?8:12;
+            put(items+(7+i)*24,address);put(address,vtable);put(address+12,std::int32_t(7+i));
+            put(address+16,fn);put(address+24,ids["Call"+std::to_string(i)]);put(address+32,actor);
+            put(address+88,std::int32_t(size));
+            put(address+first,std::uint32_t(0x04020401u|(kind==3?0x00400000u:0)));
+            put(address+first+4,std::uint8_t(kind==0?0:kind==2?2:1));
+            put(address+first+6,std::uint16_t(size));
+            put(address+first+40,reinterpret_cast<std::uint64_t>(&fixtureFunction));
+            if(ambiguous)put(address+first+12,std::uint16_t(size));
+            if(!kind)continue;
+            put(address+80,property);put(property+8,fieldClass);put(property+40,ids["Value"]);
+            put(property+56,std::int32_t(kind==3?3:1));put(property+60,std::int32_t(4));
+            put(property+64,std::uint64_t(kind==3?0x180:0x80));put(property+76,std::int32_t(0));
+            if(kind==2){
+                const auto returned=property+0x100;
+                put(property+32,returned);put(returned+8,fieldClass);put(returned+40,ids["ReturnValue"]);
+                put(returned+56,std::int32_t(1));put(returned+60,std::int32_t(4));
+                put(returned+64,std::uint64_t(0x580));put(returned+76,std::int32_t(4));
+            }
+        }
+        put(array+36,std::int32_t(23));
+    }
 }
 
 int wmain(int argc,wchar_t** argv) {
     if(argc!=4)return 2;
     const bool missing=std::wstring(argv[1])==L"missing";
     const bool delayed=std::wstring(argv[1])==L"delayed";
-    const bool hashMismatch=std::wstring(argv[1])==L"hash_mismatch";
+    const bool hashCacheRepeat=std::wstring(argv[1])==L"hash_mismatch_repeat";
+    const bool hashShifted=std::wstring(argv[1])==L"hash_mismatch_shifted";
+    const bool hashAmbiguous=std::wstring(argv[1])==L"hash_mismatch_ambiguous";
+    const bool hashMismatch=std::wstring(argv[1])==L"hash_mismatch"||hashCacheRepeat||hashShifted||hashAmbiguous;
     const bool hashBound=std::wstring(argv[1])==L"hash_bound";
     const bool aes=std::wstring(argv[1])==L"aes";
     const bool aesError=std::wstring(argv[1])==L"aes_error";
@@ -68,7 +103,7 @@ int wmain(int argc,wchar_t** argv) {
     wchar_t consoleTitle[1024]{};
     GetConsoleTitleW(consoleTitle,1024);
     std::vector<std::uint8_t> storage(0x80000);
-    if(!missing)makeFixture(storage);
+    if(!missing)makeFixture(storage,hashMismatch,hashShifted,hashAmbiguous);
     if(delayed)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
     if(sdkRetry)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
     if(sdkLiveCancel)put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,std::uint64_t(0));
@@ -87,10 +122,15 @@ int wmain(int argc,wchar_t** argv) {
     if(hashMismatch||hashBound){
         std::ofstream binding(profile,std::ios::binary|std::ios::app);
         binding<<"exe_sha256="<<(hashMismatch?std::string(64,'0'):ebon::sha256File(self))<<"\n";
+        if(hashMismatch)binding<<"name_pool_rva=0x1000\nobject_array_rva=0x2000\nprocess_event_rva=0x3000\n"
+            "process_event_vtable_index=76\nprocess_event_prefix=stale\nnetwork_version_collect=1\n"
+            "network_version_getter_rva=0x4000\ngame_rpc_native_capture=1\ngame_rpc_native_rpc_rva=0x5000\n"
+            "character_load_enabled=1\n";
     }
     ebon::save(dll.parent_path()/"EbonDumper.ini",
                "auto_dump=1\nconsole=0\nsettle_seconds=0\nmax_wait_seconds=2\ncapture_delay_seconds="+std::string(sdkHotkey?"1":"0")+"\nprofile="+profile.u8string()+
                "\noutput="+output.u8string()+"\nlog="+log.u8string()+"\n");
+     ebon::save(log,"");
     SetEnvironmentVariableW(L"EBON_AUTO_DUMP",nullptr);
     const auto start=GetTickCount64();
     if(!LoadLibraryW(dll.c_str())){std::cerr<<"LoadLibrary failed="<<GetLastError()<<"\n";return 3;}
@@ -234,14 +274,38 @@ int wmain(int argc,wchar_t** argv) {
         std::ifstream logs(log,std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(logs)),{});
         logs.close();
-        if(hashMismatch&&state.find("\"status\":\"failed\"")!=state.npos&&
-           text.find("module SHA-256 mismatch")!=text.npos){
-            const bool ok=std::filesystem::exists(output/"module_validation.json")&&
-                !std::filesystem::exists(output/"objects.jsonl")&&
-                !std::filesystem::exists(output/"sdk_hotkey_state.json")&&
-                !std::filesystem::exists(output/"aes");
-            std::cout<<"DLL module hash mismatch diagnostics: "<<(ok?"passed":"failed")<<"\n";
+        if(hashMismatch&&state.find("\"success\":true")!=state.npos){
+            // Reflection publishes its state before replacing the version cache.
+            // A previous v1 file can still exist during that short interval.
+            if(text.find("validated profile cache saved:")==text.npos||
+               text.find("Character loader unavailable:")==text.npos){Sleep(10);continue;}
+            std::ifstream validationFile(output/"module_validation.json",std::ios::binary);
+            const std::string validation((std::istreambuf_iterator<char>(validationFile)),{});
+            wchar_t selfPath[32768]{};GetModuleFileNameW(nullptr,selfPath,32768);
+            const auto digest=ebon::sha256File(selfPath);
+            const auto cachePath=profile.parent_path()/".current_build.ini";
+            if(!std::filesystem::is_regular_file(cachePath)){Sleep(10);continue;}
+            ebon::Config cached;cached.load(cachePath);
+            const bool cacheUsed=validation.find(hashCacheRepeat?"\"profile_cache_loaded\":true":"\"profile_cache_loaded\":false")!=validation.npos;
+            const bool cacheValid=cached.text("format")=="EbonCurrentBuild-v1"&&cached.text("exe_sha256")==digest&&
+                cached.number("name_pool_rva",0)>0&&cached.number("object_array_rva",0)>0&&
+                cached.number("function_layout_verified",0)==1&&
+                cached.number("function_flags_offset",-1)==(hashShifted?184:176)&&
+                cached.number("function_params_size_offset",-1)==(hashShifted?190:182)&&
+                cached.number("function_native_offset",-1)==(hashShifted?224:216)&&
+                validation.find("\"status\":\"matched\"")!=validation.npos&&
+                validation.find("\"automatic_profile\":true")!=validation.npos&&cacheUsed;
+            const bool described=text.find(hashCacheRepeat?"validated profile cache loaded":"stale code bindings cleared")!=text.npos;
+            const bool ok=cacheValid&&described&&state.find("\"layout_verified\":true")!=state.npos&&
+                state.find("\"property_layout_verified\":true")!=state.npos;
+            std::cout<<"DLL automatic profile discovery/cache: "<<(ok?"passed":"failed")<<"\n";
             return ok?0:22;
+        }
+        if(hashAmbiguous&&state.find("\"status\":\"failed\"")!=state.npos&&
+           text.find("UFunction layout unavailable")!=text.npos){
+            const bool ok=state.find("ambiguous")!=state.npos&&GetTickCount64()-start<1800;
+            std::cout<<"DLL ambiguous function layout stopped without retry: "<<(ok?"passed":"failed")<<"\n";
+            return ok?0:24;
         }
         if(delayed&&text.find("metadata is not ready")!=text.npos)
             put(reinterpret_cast<std::uint64_t>(storage.data())+0x40500+80,reinterpret_cast<std::uint64_t>(storage.data())+0x31000);

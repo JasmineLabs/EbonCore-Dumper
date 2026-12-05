@@ -7,42 +7,168 @@
 #include "../sdk/ebon_network_version.hpp"
 #include <memory>
 #include <chrono>
+#include <sstream>
 
+struct VersionProfileSelection {
+    ebon::Config config;
+    std::filesystem::path cachePath;
+    std::string templateSha256;
+    bool automatic=false;
+    bool cacheLoaded=false;
+};
+
+static std::filesystem::path versionProfileCachePath(const std::filesystem::path& profile,const std::string&){
+    return profile.parent_path()/".current_build.ini";
+}
+static void clearVersionBindings(ebon::Config& config){
+    for(auto& value:config.values){
+        const auto& key=value.first;
+        if(key.size()>=4&&key.compare(key.size()-4,4,"_rva")==0)value.second="0";
+        else if(key.size()>=13&&key.compare(key.size()-13,13,"_vtable_index")==0)value.second="-1";
+        else if(key.size()>=7&&key.compare(key.size()-7,7,"_prefix")==0)value.second.clear();
+    }
+    config.values["process_event_verified"]="0";
+    config.values["function_layout_auto"]="1";
+    config.values["function_layout_cached"]="0";
+}
+static void validateCacheLocation(const std::filesystem::path& path,const ebon::Config& base){
+    const auto rootText=base.text("client_root");if(rootText.empty())throw std::runtime_error("client_root protection is required");
+    auto root=std::filesystem::weakly_canonical(std::filesystem::path(ebon::wide(rootText))).wstring();
+    const auto target=std::filesystem::weakly_canonical(path).wstring();
+    while(!root.empty()&&(root.back()==L'\\'||root.back()==L'/'))root.pop_back();
+    if(target.size()>=root.size()&&CompareStringOrdinal(target.data(),(int)root.size(),root.data(),(int)root.size(),TRUE)==CSTR_EQUAL&&
+        (target.size()==root.size()||target[root.size()]==L'\\'||target[root.size()]==L'/'))
+        throw std::runtime_error("current cache must be outside the read-only client installation");
+}
+static VersionProfileSelection selectVersionProfile(const std::filesystem::path& profile,
+                                                     const ebon::Config& base,const std::string& digest){
+    VersionProfileSelection selection;selection.config=base;selection.automatic=true;
+    selection.templateSha256=base.text("exe_sha256");
+    selection.cachePath=versionProfileCachePath(profile,digest);
+    validateCacheLocation(selection.cachePath,base);
+    clearVersionBindings(selection.config);
+    selection.config.values["exe_sha256"]=digest;
+    if(std::filesystem::is_regular_file(selection.cachePath))try{
+        ebon::Config cached;cached.load(selection.cachePath);
+        if(cached.text("format")!="EbonCurrentBuild-v1"||cached.text("exe_sha256")!=digest)return selection;
+        if(cached.number("reflection_verified",0)){
+            for(const auto* key:{"name_pool_rva","object_array_rva","field_next_offset","field_name_offset",
+                "property_array_dim_offset","property_element_size_offset","property_flags_offset","property_offset_offset"}){
+                const auto n=cached.number(key,-1);const bool rva=std::string(key).find("_rva")!=std::string::npos;
+                if(n<0||(!rva&&n>4096)||(rva&&n==0))throw std::runtime_error("incomplete reflection cache");
+            }
+        }
+        if(!cached.number("reflection_verified",0)&&
+           !(cached.number("network_version_getter_rva",0)>0&&cached.number("network_version_hello_call_rva",0)>0))
+            throw std::runtime_error("cache contains no complete validated capability");
+        if(cached.number("function_layout_verified",0))for(const auto* key:{"function_flags_offset","function_params_size_offset","function_native_offset"})
+            if(!cached.values.count(key))throw std::runtime_error("cache function layout incomplete");
+        for(const auto& item:cached.values){const auto& key=item.first;
+            if(key.size()>=7&&key.compare(key.size()-7,7,"_offset")==0){const auto n=cached.number(key,-2);
+                if(n< -1||n>4096)throw std::runtime_error("cache layout offset outside bounds");}
+        }
+        for(const auto& item:cached.values){
+            const auto& key=item.first;
+            if(key=="name_pool_rva"||key=="object_array_rva"||key=="field_next_offset"||key=="field_name_offset"||
+               key.rfind("property_",0)==0||key.rfind("function_",0)==0||key.rfind("process_event_",0)==0||
+               key=="network_version_getter_rva"||key=="network_version_hello_call_rva")selection.config.values[key]=item.second;
+        }
+        selection.config.values["function_layout_auto"]="1";
+        selection.config.values["function_layout_cached"]=cached.text("function_layout_verified","0");
+        selection.cacheLoaded=true;
+    }catch(const std::exception& e){selection.config=base;clearVersionBindings(selection.config);selection.config.values["exe_sha256"]=digest;
+        ebon::console::logf("warn","ignoring current cache: %s",e.what());}
+    return selection;
+}
+class CurrentCacheLock {
+    HANDLE mutex_=nullptr;
+public:
+    CurrentCacheLock(){mutex_=CreateMutexW(nullptr,FALSE,L"Local\\EbonCoreCurrentBuildCache");
+        if(!mutex_)throw std::runtime_error("cannot create current cache mutex");
+        const auto result=WaitForSingleObject(mutex_,5000);
+        if(result!=WAIT_OBJECT_0&&result!=WAIT_ABANDONED){CloseHandle(mutex_);mutex_=nullptr;throw std::runtime_error("current cache is busy");}}
+    ~CurrentCacheLock(){if(mutex_){ReleaseMutex(mutex_);CloseHandle(mutex_);}}
+};
+static void publishCurrentCache(const std::filesystem::path& path,const ebon::Config& cache){
+    std::filesystem::create_directories(path.parent_path());
+    auto temporary=path;temporary+=".tmp."+std::to_string(GetCurrentProcessId())+"."+std::to_string(GetCurrentThreadId());
+    std::string contents;for(const auto& item:cache.values)contents+=item.first+"="+item.second+"\n";
+    ebon::save(temporary,contents);
+    if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        const auto error=GetLastError();DeleteFileW(temporary.c_str());
+        throw std::runtime_error("cannot publish current cache, Win32="+std::to_string(error));
+    }
+}
+static ebon::Config currentCache(const std::filesystem::path& path,const std::string& digest){
+    ebon::Config cache;try{cache.load(path);}catch(...){cache.values.clear();}
+    if(cache.text("format")!="EbonCurrentBuild-v1"||cache.text("exe_sha256")!=digest)cache.values.clear();
+    cache.values["format"]="EbonCurrentBuild-v1";cache.values["exe_sha256"]=digest;return cache;
+}
+static void cacheNetworkVersion(const std::filesystem::path& path,const std::string& digest,const ebon::NetworkVersionObservation& version){
+    if(!version.bindingVerified)return;
+    CurrentCacheLock lock;auto cache=currentCache(path,digest);
+    cache.values["network_version_getter_rva"]=ebon::hex(version.getterRva);
+    cache.values["network_version_hello_call_rva"]=ebon::hex(version.helloRva);
+    publishCurrentCache(path,cache);
+}
+static void cacheValidatedProfile(const std::filesystem::path& path,const ebon::Module& module,
+                                  const std::string& digest,const ebon::Reflection& reflection){
+    const auto pool=reflection.poolAddress(),objects=reflection.objectArrayAddress();
+    if(!pool||!objects||pool<module.base||objects<module.base)throw std::runtime_error("reflection globals are outside module");
+    CurrentCacheLock lock;auto cache=currentCache(path,digest);const auto& l=reflection.layout();cache.values["reflection_verified"]="1";
+    cache.values["name_pool_rva"]=ebon::hex(pool-module.base);cache.values["object_array_rva"]=ebon::hex(objects-module.base);
+#define CACHE(member,key) cache.values[key]=std::to_string(l.member)
+    CACHE(fieldNext,"field_next_offset");CACHE(fieldName,"field_name_offset");CACHE(propArray,"property_array_dim_offset");
+    CACHE(propElement,"property_element_size_offset");CACHE(propFlags,"property_flags_offset");CACHE(propOffset,"property_offset_offset");
+    CACHE(functionFlags,"function_flags_offset");CACHE(functionParmsSize,"function_params_size_offset");CACHE(functionNative,"function_native_offset");
+    CACHE(functionRpcId,"function_rpc_id_offset");CACHE(functionRpcResponseId,"function_rpc_response_id_offset");
+    CACHE(propertyRepIndex,"property_rep_index_offset");CACHE(propertyRepCondition,"property_rep_condition_offset");CACHE(propertyRepNotify,"property_rep_notify_offset");
+#undef CACHE
+    cache.values["function_layout_verified"]=reflection.functionLayoutVerified()?"1":"0";
+    reflection.processEvent.apply(cache);publishCurrentCache(path,cache);
+}
 static void validateModuleProfile(const ebon::Config& config,const ebon::Module& module,
                                   const std::string& digest,const std::filesystem::path& profile,
-                                  const std::filesystem::path& output) {
-    auto expected=config.text("exe_sha256");
-    std::transform(expected.begin(),expected.end(),expected.begin(),[](unsigned char c){return (char)std::tolower(c);});
-    const bool matched=expected.empty()||expected==digest;
+                                  const std::filesystem::path& output,const std::filesystem::path& path,
+                                  const std::string& templateSha256,bool automatic,bool cacheLoaded){
     std::filesystem::create_directories(output);
     ebon::save(output/"module_validation.json",
-        "{\"format\":\"EbonModuleValidation-v1\",\"status\":"+ebon::quote(!matched?"profile_mismatch":expected.empty()?"unbound":"matched")+
-        ",\"profile\":"+ebon::quote(profile.u8string())+",\"module_path\":"+ebon::quote(ebon::utf8(module.path))+
-        ",\"expected_sha256\":"+ebon::quote(expected)+",\"actual_sha256\":"+ebon::quote(digest)+
-        ",\"layout_verified\":false,\"function_bindings_verified\":false}\n");
-    if(!matched)throw std::runtime_error("module SHA-256 mismatch; profile does not match the running build; expected="+
-        expected+" actual="+digest+"; see module_validation.json; prepare-profile-update clears old RVAs before rediscovery");
+        "{\"format\":\"EbonModuleValidation-v1\",\"process_id\":"+std::to_string(GetCurrentProcessId())+",\"status\":\"matched\",\"profile\":"+ebon::quote(profile.u8string())+
+        ",\"module_path\":"+ebon::quote(ebon::utf8(module.path))+",\"expected_sha256\":"+ebon::quote(digest)+
+        ",\"actual_sha256\":"+ebon::quote(digest)+",\"template_sha256\":"+ebon::quote(templateSha256)+
+        ",\"profile_cache_path\":"+ebon::quote(path.u8string())+",\"automatic_profile\":"+(automatic?"true":"false")+
+        ",\"profile_cache_loaded\":"+(cacheLoaded?"true":"false")+
+        ",\"stale_function_bindings_cleared\":true,\"layout_verified\":false,\"function_bindings_verified\":false}\n");
+    (void)config;
 }
 
 static int dump(DWORD pid,const std::filesystem::path& profile,const std::filesystem::path& output) {
     try {
-        ebon::Config config;
-        config.load(profile);
+        ebon::Config base;
+        base.load(profile);
         std::unique_ptr<ebon::MemoryReader> reader;
         if(pid==GetCurrentProcessId()){
             reader=std::make_unique<ebon::InProcessReader>();
         } else {
             reader=std::make_unique<ebon::ProcessReader>(pid);
         }
-        auto module=ebon::findModule(pid,ebon::wide(config.text("module","HTGame.exe")));
+        auto module=ebon::findModule(pid,ebon::wide(base.text("module","HTGame.exe")));
         auto digest=ebon::sha256File(module.path);
-        validateModuleProfile(config,module,digest,profile,output);
+        auto selected=selectVersionProfile(profile,base,digest);
+        auto config=std::move(selected.config);
+        validateModuleProfile(config,module,digest,profile,output,selected.cachePath,selected.templateSha256,selected.automatic,selected.cacheLoaded);
+        if(selected.automatic)ebon::console::log(selected.cacheLoaded?"success":"info",selected.cacheLoaded?
+            "validated profile cache loaded for this exact executable build":
+            "new executable build detected; stale code bindings cleared and reflection discovery enabled");
         ebon::SnapshotReader snapshot(*reader);
         ebon::Reflection reflection(snapshot,config,module);
         reflection.moduleSha256=digest;
         bool ok=reflection.collect();
         reflection.write(output,ok);
-        ebon::saveNetworkVersion(output,ebon::observeNetworkVersion(*reader,config,module,digest));
+        if(ok)try{cacheValidatedProfile(selected.cachePath,module,digest,reflection);}
+            catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
+        const auto version=ebon::observeNetworkVersion(*reader,config,module,digest);
+        ebon::saveNetworkVersion(output,version);cacheNetworkVersion(selected.cachePath,digest,version);
         std::string summary="objects="+std::to_string(reflection.objects.size())+" types="+std::to_string(reflection.types.size())+" properties="+std::to_string(reflection.propertyCount)+" success="+std::to_string(ok?1:0)+"\n";
         std::cout<<summary;
         OutputDebugStringA(("[ebon_dumper] "+summary).c_str());
@@ -71,8 +197,9 @@ static int dumpNetworkVersion(DWORD pid,const std::filesystem::path& profile,con
     else reader=std::make_unique<ebon::ProcessReader>(pid);
     const auto module=ebon::findModule(pid,ebon::wide(config.text("module","HTGame.exe")));
     const auto digest=ebon::sha256File(module.path);
+    auto selected=selectVersionProfile(profile,config,digest);config=selected.config;
     const auto version=ebon::observeNetworkVersion(*reader,config,module,digest);
-    ebon::saveNetworkVersion(output,version);
+    ebon::saveNetworkVersion(output,version);cacheNetworkVersion(selected.cachePath,digest,version);
     ebon::save(output/"dump_state.json","{\"format\":\"EbonNetworkVersionCapture-v1\",\"build\":{\"sha256\":"+
         ebon::quote(digest)+"},\"module_base\":"+ebon::quote(ebon::hex(module.base))+",\"reflection_captured\":false}\n");
     std::cout<<version.json();return version.value?0:1;
@@ -127,7 +254,7 @@ static void logNetworkScanProgress(const char* prefix,const ebon::NetworkScanPro
 
 static bool captureSdk(const ebon::Config& config,const ebon::Module& module,
                        const std::string& digest,const std::filesystem::path& output,
-                       std::int64_t maxWaitSec,bool unbounded=false,
+                       const std::filesystem::path& profileCache,std::int64_t maxWaitSec,bool unbounded=false,
                        std::function<bool()> cancellationCheck={},bool* cancelled=nullptr) {
     std::filesystem::create_directories(output);
     ebon::InProcessReader memory;
@@ -165,6 +292,9 @@ static bool captureSdk(const ebon::Config& config,const ebon::Module& module,
                 current.report("writing",current.objects.size(),current.objects.size());
                 current.write(output,true);
                 current.checkDeadline();
+                try{cacheValidatedProfile(profileCache,module,digest,current);
+                    ebon::console::logf("success","validated profile cache saved: %s",profileCache.u8string().c_str());}
+                catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
                 ebon::saveNetworkVersion(output,ebon::observeNetworkVersion(memory,config,module,digest));
                 ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
                     prefix,
@@ -185,14 +315,15 @@ static bool captureSdk(const ebon::Config& config,const ebon::Module& module,
         ebon::console::logf("info","F6 SDK capture stopped by the next F6 press; diagnostics=%s",
             (output/"dump_state.json").u8string().c_str());
         return false;
-    } catch(const std::exception& e){current.errors.push_back(e.what());}
+    } catch(const std::exception& e){current.errors.push_back(e.what());ebon::console::log("error",e.what());}
     current.writeState(output,false,"failed");
     ebon::console::logf("error","%sSDK dump failed; diagnostics=%s",prefix,(output/"dump_state.json").u8string().c_str());
     return false;
 }
 
 static bool captureResources(const ebon::Config& config,const ebon::Module& module,
-                             const std::string& digest,const std::filesystem::path& output) {
+                             const std::string& digest,const std::filesystem::path& profileCache,
+                             const std::filesystem::path& output) {
     bool outputOwned=false;
     try {
         std::filesystem::create_directories(output.parent_path());
@@ -205,6 +336,7 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         // Capture the menu component cache in the same fresh inventory as its
         // instance and tables. This also avoids pairing different sessions.
         resourceConfig.values["collect_network"]=config.number("resource_capture_network",1)?"1":"0";
+        resourceConfig.values["allow_partial_function_layout"]="1";
         const auto timeout=config.number("resource_timeout_seconds",180);
         if(timeout<1||timeout>1800)throw std::runtime_error("resource_timeout_seconds must be in 1..1800");
         ebon::console::logf("info","F10 resource capture started: %s",output.u8string().c_str());
@@ -273,7 +405,7 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
                     for(std::size_t i=0;i<std::min<std::size_t>(current->errors.size(),8);++i)detail+=" | "+current->errors[i];
                     for(std::size_t i=0;i<std::min<std::size_t>(current->unresolved.size(),8);++i)detail+=" | "+current->unresolved[i];
                     attemptDiagnostics.push_back(detail);
-                    ebon::console::log("warn","fresh reflection has transient errors; exporting with per-object validation: "+detail);
+                    ebon::console::log("warn","fresh reflection is incomplete; exporting with per-object validation: "+detail);
                 }
                 break;
             }
@@ -307,6 +439,9 @@ static bool captureResources(const ebon::Config& config,const ebon::Module& modu
         pipeline("writing_reflection");
         current->write(output/"reflection",reflectionClean);
         if(!reflectionClean)current->writeState(output/"reflection",false,"partial_live_inventory");
+        if(reflectionClean)try{cacheValidatedProfile(profileCache,module,digest,*current);
+            ebon::console::logf("success","validated profile cache saved: %s",profileCache.u8string().c_str());}
+            catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
         metadataDone=GetTickCount64();
         pipeline("resources");
         ebon::console::log("info","F10 reflection saved; exporting resource bodies");
@@ -350,6 +485,7 @@ struct ResourceHotkeyJob {
     ebon::Config config;
     ebon::Module module;
     std::string digest;
+    std::filesystem::path profileCache;
     std::filesystem::path output;
     DWORD terminalPid;
 };
@@ -415,7 +551,7 @@ static DWORD WINAPI resourceHotkeyWorker(LPVOID param) {
                 while(std::filesystem::exists(lastOutput));
                 lastSuccess=false;
                 publish("running");
-                lastSuccess=captureResources(config,job->module,job->digest,lastOutput);
+                lastSuccess=captureResources(config,job->module,job->digest,job->profileCache,lastOutput);
                 publish("armed");
             }catch(const std::exception& e){ebon::console::logf("warn","F10 request failed: %s",e.what());}
             wasDown=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
@@ -425,8 +561,9 @@ static DWORD WINAPI resourceHotkeyWorker(LPVOID param) {
 }
 
 static void startResourceHotkey(const ebon::Config& config,const ebon::Module& mod,const std::string& digest,
+                                const std::filesystem::path& profileCache,
                                 const std::filesystem::path& output,DWORD terminalPid) {
-    auto job=std::make_unique<ResourceHotkeyJob>(ResourceHotkeyJob{config,mod,digest,output,terminalPid});
+    auto job=std::make_unique<ResourceHotkeyJob>(ResourceHotkeyJob{config,mod,digest,profileCache,output,terminalPid});
     HMODULE module=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(&resourceHotkeyWorker),&module))
         throw std::runtime_error("cannot retain DLL for the F10 listener");
@@ -437,7 +574,8 @@ static void startResourceHotkey(const ebon::Config& config,const ebon::Module& m
 }
 
 static void captureCharacter(const ebon::Config& config,const ebon::Module& module,const std::string& digest,
-                             const ebon::Reflection& reflection,const std::filesystem::path& output,
+                             const std::filesystem::path& profileCache,const ebon::Reflection& reflection,
+                             const std::filesystem::path& output,
                              const std::filesystem::path& request){
     std::filesystem::path job;std::string id,path;bool owned=false;
     const auto state=[&](const char* phase,const std::string& error="",std::uint64_t result=0){
@@ -466,7 +604,7 @@ static void captureCharacter(const ebon::Config& config,const ebon::Module& modu
         focused.values.erase("resource_category");
         focused.values["resource_feature_only"]="1";focused.values["resource_feature_exports"]="1";
         focused.values["resource_character_max_objects"]="8192";
-        if(!captureResources(focused,module,digest,job/"resources"/"res_1"))
+        if(!captureResources(focused,module,digest,profileCache,job/"resources"/"res_1"))
             throw std::runtime_error("Character resource export failed; inspect resources/res_1/resource_state.json");
         state("export_finished","",loaded);
         ebon::console::log("success","Character export finished; inspect the automatic audit for remaining data: "+job.u8string());
@@ -655,7 +793,6 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         const bool sdkHotkey=config.number("sdk_hotkey",1)!=0;
         const bool sdkLiveHotkey=config.number("sdk_live_hotkey",1)!=0;
         const auto sdkBodyOutput=std::filesystem::path(ebon::wide(config.text("sdk_output",(dllDir.parent_path()/"out"/"sdk"/"CppSDK").u8string())));
-        sampleRequested=config.number("game_rpc_sample_capture",0)!=0;
         validateOutput(profilePath, outputPath);
         std::filesystem::create_directories(outputPath);
         outputReserved = true;
@@ -675,11 +812,19 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         ebon::console::log("info", "validating target module SHA-256");
         const auto mod = ebon::findModule(GetCurrentProcessId(), ebon::wide(config.text("module", "HTGame.exe")));
         const auto digest = ebon::sha256File(mod.path);
-        validateModuleProfile(config,mod,digest,profilePath,outputPath);
+
+        auto selected=selectVersionProfile(profilePath,config,digest);
+        config=std::move(selected.config);
+        const auto profileCache=selected.cachePath;
+        sampleRequested=config.number("game_rpc_sample_capture",0)!=0;
+        validateModuleProfile(config,mod,digest,profilePath,outputPath,profileCache,selected.templateSha256,selected.automatic,selected.cacheLoaded);
+        if(selected.automatic)ebon::console::log(selected.cacheLoaded?"success":"info",selected.cacheLoaded?
+            "validated profile cache loaded for this exact executable build":
+            "new executable build detected; stale code bindings cleared and reflection discovery enabled");
         ebon::console::logf("success", "module validated: %s sha256=%s", ebon::utf8(mod.name).c_str(), digest.c_str());
         if(sampleRequested)ebon::console::log("info","[F8] status=initializing | 正在等待反射采集和入口校验，就绪后会明确提示。反射/F10 完成不代表 F8 就绪。");
         if(config.number("resource_hotkey",1)){
-            try{startResourceHotkey(config,mod,digest,outputPath,logViewerPid);}
+            try{startResourceHotkey(config,mod,digest,profileCache,outputPath,logViewerPid);}
             catch(const std::exception& e){ebon::console::logf("warn","F10 listener failed: %s",e.what());}
         }
 
@@ -777,9 +922,15 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         reflection.moduleSha256 = digest;
         if(sdkLiveCapture)reflection.setCancellationCheck([&](){return consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial);});
         ebon::NetworkVersionObservation lastVersion;
-        bool versionPublished=false;
+        bool versionPublished=false;ULONGLONG lastVersionScan=0;
         const auto updateVersion=[&](const std::filesystem::path& where,bool force){
+            const auto now=GetTickCount64();
+            if(!force&&versionPublished&&!lastVersion.bindingVerified&&now-lastVersionScan<30000)return;
+            lastVersionScan=now;
             const auto version=ebon::observeNetworkVersion(memory,config,mod,digest);
+            if(version.bindingVerified){config.values["network_version_getter_rva"]=ebon::hex(version.getterRva);
+                config.values["network_version_hello_call_rva"]=ebon::hex(version.helloRva);}
+            try{if(!versionPublished||version.getterRva!=lastVersion.getterRva||version.helloRva!=lastVersion.helloRva)cacheNetworkVersion(profileCache,digest,version);}catch(const std::exception& e){ebon::console::logf("warn","NetworkVersion cache: %s",e.what());}
             if(force||!versionPublished||version.status!=lastVersion.status||version.value!=lastVersion.value){
                 ebon::saveNetworkVersion(where,version);
                 if(where==outputPath){
@@ -878,6 +1029,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             if(!config.number("game_rpc_sample_capture",0))return;
                             std::string sampleStatus;
                             try{
+                                reflection.processEvent.apply(config);
                                 rpcSampleCapture.install(memory,reflection,config,mod,outputPath,sampleStatus);
                             }catch(const std::exception& e){
                                 try{ebon::save(outputPath/"game_rpc_sample_state.json","{\"format\":\"EbonGameRpcSampleCapture-v1\",\"status\":\"error\",\"hotkey\":\"F8\",\"window_seconds\":30,\"error\":"+ebon::quote(e.what())+",\"wire_packet_bytes_captured\":false}\n");}catch(...){}
@@ -885,12 +1037,20 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             }
                         };
                         const bool ok = reflection.collect();
-                        ebon::console::logf("info","validated field layout: next=0x%llx name=0x%llx array=0x%llx offset=0x%llx",
-                                            (unsigned long long)reflection.layout().fieldNext,(unsigned long long)reflection.layout().fieldName,
-                                            (unsigned long long)reflection.layout().propArray,(unsigned long long)reflection.layout().propOffset);
                         if(ok){
+                            ebon::console::logf("info","validated field layout: next=0x%llx name=0x%llx array=0x%llx offset=0x%llx",
+                                                (unsigned long long)reflection.layout().fieldNext,(unsigned long long)reflection.layout().fieldName,
+                                                (unsigned long long)reflection.layout().propArray,(unsigned long long)reflection.layout().propOffset);
+                            if(reflection.functionLayoutVerified())ebon::console::logf("info",
+                                "validated function layout: flags=0x%llx parameter_size=0x%llx native=%lld",
+                                (unsigned long long)reflection.layout().functionFlags,
+                                (unsigned long long)reflection.layout().functionParmsSize,
+                                (long long)reflection.layout().functionNative);
                             reflection.report("writing",reflection.objects.size(),reflection.objects.size());
                             reflection.write(outputPath,true);
+                            try{cacheValidatedProfile(profileCache,mod,digest,reflection);
+                                ebon::console::logf("success","validated profile cache saved: %s",profileCache.u8string().c_str());}
+                            catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
                             updateVersion(outputPath,true);
                             ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
                                                 prefix,reflection.objects.size(),reflection.types.size(),reflection.propertyCount,outputPath.u8string().c_str());
@@ -898,11 +1058,20 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             if(sdkLiveCapture)publishSdkLive(outputPath,"complete",outputPath,sdkLiveRuns,true,logViewerPid);
                             const auto watchSeconds=ini.number("network_watch_seconds",0);
                             const bool sampleEnabled=config.number("game_rpc_sample_capture",0)!=0;
-                            const bool characterEnabled=config.number("character_load_enabled",0)!=0;
+                            const bool characterRequested=config.number("character_load_enabled",0)!=0;
+                            bool characterEnabled=false;
+                            if(characterRequested){
+                                ebon::character_loader::Loader loader(config);std::string loaderError;
+                                characterEnabled=loader.bind(memory,reflection,config,mod,loaderError);
+                                ebon::save(outputPath/"character_loader_ready.json","{\"format\":\"EbonCharacterLoaderReady-v1\",\"process_id\":"+std::to_string(GetCurrentProcessId())+
+                                    ",\"build_sha256\":"+ebon::quote(digest)+",\"enabled\":"+(characterEnabled?"true":"false")+
+                                    ",\"status\":"+ebon::quote(characterEnabled?"ready":"unavailable")+",\"error\":"+ebon::quote(loaderError)+"}\n");
+                                ebon::console::log(characterEnabled?"success":"warn",characterEnabled?
+                                    "Character loader ready; use capture-character after entering the game scene.":"Character loader unavailable: "+loaderError);
+                            }
                             const auto versionWatchSeconds=config.number("network_version_watch_seconds",900);
                             if(versionWatchSeconds<0||versionWatchSeconds>3600)throw std::runtime_error("network_version_watch_seconds must be in 0..3600");
-                            const bool versionWatch=config.number("network_version_collect",1)&&
-                                config.number("network_version_getter_rva",0)>0&&versionWatchSeconds>0;
+                            const bool versionWatch=config.number("network_version_collect",1)&&versionWatchSeconds>0;
                             if(watchSeconds<0||watchSeconds>1800)throw std::runtime_error("network_watch_seconds must be in 0..1800");
                             if(sdkHotkey||sdkLiveHotkey||sampleEnabled||watchSeconds>0||versionWatch||characterEnabled){
                                 if(sdkHotkey)ebon::console::log("success","F5 SDK dump ready again; later captures write sdk_snapshot_N without overwriting the first dump.");
@@ -913,11 +1082,6 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                 ULONGLONG nextVersionCheck=0,nextRpcSampleFlush=0;
                                 unsigned serial=0;
                                 bool wasF8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-                                if(characterEnabled){
-                                    ebon::save(outputPath/"character_loader_ready.json","{\"format\":\"EbonCharacterLoaderReady-v1\",\"process_id\":"+std::to_string(GetCurrentProcessId())+
-                                        ",\"build_sha256\":"+ebon::quote(digest)+",\"enabled\":true}\n");
-                                    ebon::console::log("success","Character loader ready; use capture-character after entering the game scene.");
-                                }
                                 const bool sampleHotkey=rpcSampleCapture.installed();
                                 if(sampleEnabled)rpcSampleCapture.reportStatus();
                                 while(sdkHotkey||sdkLiveHotkey||sampleEnabled||characterEnabled||GetTickCount64()<until||(versionWatch&&GetTickCount64()<versionUntil)){
@@ -929,7 +1093,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                         ++sdkRuns;
                                         publishSdk("running",sdkOutput,false);
                                         bool sdkOk=false;
-                                        try{sdkOk=captureSdk(config,mod,digest,sdkOutput,sdkWaitSec);}
+                                        try{sdkOk=captureSdk(config,mod,digest,sdkOutput,profileCache,sdkWaitSec);}
                                         catch(const std::exception& e){ebon::console::logf("error","F5 SDK dump failed: %s",e.what());}
                                         finishSdk(sdkOutput,sdkOk);
                                     }
@@ -943,7 +1107,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                         publishSdkLive(outputPath,"running",sdkOutput,sdkLiveRuns,false,logViewerPid);
                                         ebon::console::log("info","F6 unlimited SDK capture started; the next F6 press cancels it");
                                         bool sdkOk=false,stopped=false;
-                                        try{sdkOk=captureSdk(config,mod,digest,sdkOutput,sdkWaitSec,true,
+                                        try{sdkOk=captureSdk(config,mod,digest,sdkOutput,profileCache,sdkWaitSec,true,
                                             [&](){return consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial);},&stopped);}
                                         catch(const std::exception& e){ebon::console::logf("error","F6 SDK dump failed: %s",e.what());}
                                         finishSdk(sdkOutput,sdkOk);
@@ -952,7 +1116,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                     }
                                     const auto characterRequest=outputPath/"character_capture.request";
                                     if(characterEnabled&&GetFileAttributesW(characterRequest.c_str())!=INVALID_FILE_ATTRIBUTES)
-                                        captureCharacter(config,mod,digest,reflection,outputPath,characterRequest);
+                                        captureCharacter(config,mod,digest,profileCache,reflection,outputPath,characterRequest);
                                     if(rpcSampleCapture.installed()&&GetTickCount64()>=nextRpcSampleFlush){
                                         nextRpcSampleFlush=GetTickCount64()+500;
                                         try{rpcSampleCapture.pollRequest();rpcSampleCapture.flush();}catch(const std::exception& e){ebon::console::logf("warn","Game RPC sample flush failed: %s",e.what());}
@@ -977,11 +1141,16 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                         DeleteFileW(request.c_str());
                                         const auto followup=outputPath/("network_snapshot_"+std::to_string(++serial));
                                         try{
-                                            ebon::Config nextConfig;nextConfig.load(profilePath);
-                                            if(nextConfig.text("exe_sha256")!=config.text("exe_sha256"))throw std::runtime_error("recapture profile changed target module hash");
+                                            ebon::Config nextBase;nextBase.load(profilePath);
+
+
+                                            auto nextSelection=selectVersionProfile(profilePath,nextBase,digest);
+                                            auto nextConfig=std::move(nextSelection.config);
                                             snapshot.reset();ebon::Reflection next(snapshot,nextConfig,mod);next.moduleSha256=digest;
                                             next.setDeadline(GetTickCount64()+180000);
                                             try{const bool ready=next.collect();next.write(followup,ready);
+                                                if(ready)try{cacheValidatedProfile(profileCache,mod,digest,next);}
+                                                    catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
                                                 ebon::saveNetworkVersion(followup,ebon::observeNetworkVersion(memory,nextConfig,mod,digest));
                                                 updateVersion(outputPath,true);
                                                 ebon::console::logf(ready?"success":"warn","network recapture finished: %s success=%d",followup.u8string().c_str(),ready?1:0);}

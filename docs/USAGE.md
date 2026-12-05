@@ -1,6 +1,6 @@
 # EbonCore-Dumper 详细使用指南
 
-> 所有命令均在仓库根目录执行。历史实机数据和 `out/`、`build/candidate-*` 证据目录只在本地保留，不随公仓分发。新环境请先运行 `build_native.bat`；未知客户端版本仍需重新验证布局。返回 [项目首页](../README.md)。
+> 所有命令均在仓库根目录执行。运行产物不随公仓分发，历史产物按当前保留策略清理。新环境请先运行 `build_native.bat`；未知客户端版本仍需重新验证布局。返回 [项目首页](../README.md)。
 
 面向 Windows x64 Unreal Engine 5 客户端的**只读反射采集 + C++ SDK 生成**工具链，当前以《异环》（`HTGame.exe`）为本机验证样本。除反射采集外，还包含 AES Pak 索引密钥搜索、Pak/IoStore 资源清单与 RPC/复制元数据导出。
 
@@ -42,7 +42,7 @@
 
 ```powershell
 .\build_native.bat              # 输出到 build\
-.\build_native.bat build-aes    # 独立输出目录，AES 采集流程使用
+.\build_native.bat              # 默认且统一的 build 输出目录
 ```
 
 | 产物 | 用途 |
@@ -81,7 +81,7 @@ F6 首次采集也使用根目录；之后输出到独立的 `sdk_snapshot_N/`�
 
 `network_runtime` 在遍历期间约每秒报告已读节点、待处理节点、遍历字节和证据字节。`dump_state.json` 中的 `network_scan_progress` 保存最后一份统计。首次 F6 取消时另存 `dump_state.cancelled_N.json`，后续采集可从相应的 `sdk_snapshot_N/dump_state.json` 查看诊断。
 
-标准 profile 的 F5 成功快照由日志终端自动启动的独立 Python 生成器转换为 C++ SDK 正文，固定写到 **`G:\EbonCore-Dumper\out\sdk\CppSDK`**（`sdk_output` 可配置）。其中包含 `SDK.hpp`、`Types.hpp`、`Packages/*.hpp`、`Runtime.cpp` 等真实代码文件。生成成功后才替换目标目录，上一份保留为同级 `CppSDK.previous_<时间>_<ID>`；`sdk_body_state.json` 记录正文生成结果。该流程不依赖注入启动脚本继续运行，`--no-sdk` 不关闭终端 F5 的独立正文生成器。
+标准 profile 的 F5 成功快照由日志终端自动启动的独立 Python 生成器转换为 C++ SDK 正文，固定写到 **`G:\EbonCore-Dumper\out\sdk\CppSDK`**（`sdk_output` 可配置）。其中包含 `SDK.hpp`、`Types.hpp`、`Packages/*.hpp`、`Runtime.cpp` 等真实代码文件。生成成功后才替换目标目录，临时旧版在替换成功后立即删除；`sdk_body_state.json` 记录正文生成结果。该流程不依赖注入启动脚本继续运行，`--no-sdk` 不关闭终端 F5 的独立正文生成器。
 日志先报告 `reflection written`，固定目录发布完成后再报告 `C++ SDK published`。
 默认 `inject-and-dump` 在 F5 模式下等待这个独立生成器的结果，不再额外生成一份 `cpp_injected_*`。显式传入 `--sdk-out` 时仍按指定目录执行生成；`sdk_hotkey=0` 的自动采集保留原有生成路径。
 
@@ -145,25 +145,25 @@ SDK 目录主要内容：`SDK.hpp`、`Types.hpp`、`Enums.hpp`、`Basic.hpp`、`
 
 注入后 AES 不会自动开扫：它只在**本次采集的 Dumper 终端窗口**里按键才启动。终端自己读取自己的控制台输入队列（`CONIN$`），一旦收到 F9 就在采集目录写入 `aes_hunt.request`，游戏进程侧的监听线程消费该请求后才启动扫描。因此快捷键只存在于那个终端窗口内，游戏窗口或其他程序的按键不会触发。
 
-`run_injector.bat` 会先检查 `build-aes` 的原生程序；产物缺失或早于原生源码（含头文件）时自动重建。首先检查模块代码中的八段 32 位栈写入指令，重建没有连续存储的 Key（`instruction_keys` / `immediate32`）；随后检查模块数据区与私有内存中的文本、对齐二进制候选，最后做非对齐搜索。读取前复查页面状态；`bytes_unread`、`range_address`、`region_index` 与 `completed_sweeps` 记录未读字节、扫描位置和实际完成轮数。`wait-aes` 跟随监听器的 `last_output`，重复扫描会读取最新 `aes_N`，不会直接返回第一次扫描的旧终态。
+`run_inject.bat aes` 会先检查 `build` 的原生程序；产物缺失或早于原生源码（含头文件）时自动重建。首先检查模块代码中的八段 32 位栈写入指令，重建没有连续存储的 Key（`instruction_keys` / `immediate32`）；随后检查模块数据区与私有内存中的文本、对齐二进制候选，最后做非对齐搜索。读取前复查页面状态；`bytes_unread`、`range_address`、`region_index` 与 `completed_sweeps` 记录未读字节、扫描位置和实际完成轮数。`wait-aes` 跟随监听器的 `last_output`，重复扫描会读取最新 `aes_N`，不会直接返回第一次扫描的旧终态。
 
 样本目录同时发现 `.pak` 和 `.utoc`，零 GUID 逐容器保留。Pak 的完整索引 SHA-1 支持最多 15 字节 AES 对齐填充前的原始长度，不要求填充值为零；`verification_method=pak_index_sha1`。IoStore 目录没有存储摘要，因此验证完整字符串表、目录/文件连通性、循环、块引用和末尾长度；`verification_method=io_store_directory_structure`，不代表签名或资源块哈希已验证。Key 的成功状态必须为 `verified`，并与 `aes_key.txt` 一致。
 
 模块可写区、模块只读数据区先于堆扫描。`aes_snapshot_module=1` 时，进程内扫描超时后会先进入 `collecting_evidence`，在读取预算 15 秒、模块上限 512 MiB 内保存 `module_memory.bin` 与 `module_memory.json`，再发布 `timed_out`。状态中的 `module_snapshot` 指向快照说明；快照按 RVA 排列，未读字节为零占位，实际读取范围由 `captured_ranges` 标明，不能将其当作完整解包 EXE。`aes_snapshot_module=0` 关闭这项失败证据采集。
 
 ```powershell
-.\run_injector.bat    # 注入采集；等待后在 Dumper 终端里按 F9
+.\run_inject.bat aes    # 注入采集；等待后在 Dumper 终端里按 F9
 
 # 等价命令行
-python tools/ebon_cli.py inject-and-dump --injector build-aes/EbonDebugInject.exe `
-  --dumper build-aes/EbonDumper.dll --no-sdk --wait-aes
+python tools/ebon_cli.py inject-and-dump --injector build/EbonDebugInject.exe `
+  --dumper build/EbonDumper.dll --no-sdk --wait-aes
 
 # 无终端（console=0）或脚本触发：直接写请求文件
 New-Item -ItemType File <本次采集目录>\aes_hunt.request
 
 # 独立只读扫描 / 离线扫描
-build-aes\EbonAesScan.exe   --pid <PID> --pak "<Pak 文件或目录>" --out out/aes/<新目录> --seconds 120
-build-aes\EbonAesFinder.exe --file <镜像文件> --pak "<Pak 文件或目录>" --out out/aes/<新目录>
+build\EbonAesScan.exe   --pid <PID> --pak "<Pak 文件或目录>" --out out/aes/<新目录> --seconds 120
+build\EbonAesFinder.exe --file <镜像文件> --pak "<Pak 文件或目录>" --out out/aes/<新目录>
 python tools/ebon_cli.py wait-aes --capture out/reflection/<本次目录> --seconds 180
 ```
 
@@ -179,7 +179,7 @@ cmd /c build_native.bat build-test\dumper-resource
 python tools\ebon_cli.py inject-and-dump `
   --injector build-test/dumper-resource/EbonDebugInject.exe `
   --dumper build-test/dumper-resource/EbonDumper.dll `
-  --profile profiles/nte-ue5-resource-export.ini --dump-out $Capture `
+  --profile profiles/nte-ue5.ini --dump-out $Capture `
   --log out/ebon_inject_f10.log --seconds 900 --no-sdk
 ```
 
@@ -343,12 +343,10 @@ build\EbonResourceSelfTest.exe
 EbonCore-Dumper/
 ├─ build_native.bat               # MSVC x64 构建全部原生目标
 ├─ run_inject.bat                 # 注入采集 → 等终态 → 生成 C++ SDK
-├─ run_inject.ps1                 # 同上的参数化版本
-├─ run_injector.bat               # AES 抓取流程（走 build-aes\）
 ├─ requirements.txt               # 可选 Python 依赖
 ├─ profiles/
 │  ├─ nte-ue5.ini                 # 版本绑定：模块哈希、反射偏移、采集/AES 参数
-│  └─ nte-sdk-runtime.json        # ProcessEvent 入口与模块哈希证据
+│  └─ .current_build.ini          # 原子覆盖的当前构建缓存
 ├─ native/
 │  ├─ common/                     # ebon_common.hpp（配置/哈希/内存工具）、ebon_console.hpp（日志终端）
 │  ├─ dumper/                     # EbonDumper.cpp（EXE/DLL 共用）、EbonLogConsole.cpp、
@@ -378,28 +376,36 @@ EbonCore-Dumper/
 - 注入器输出 `DONE` 只代表 DLL 加载成功，采集结果以本次目录的状态文件为准。
 - AES 的 `armed`（等待 F9）以及 `timed_out`/`exhausted`/`disabled`/`error` 都不代表抓取成功；`aes_hotkey_state.json` 只描述监听器本身。
 
-## 版本绑定
+## 自动适配与当前缓存
 
-`profiles/nte-ue5.ini` 绑定 `HTGame.exe` 的 SHA-256（`exe_sha256`），并给出 NamePool、对象数组与 FProperty/FField 的偏移；RVA 置 `0` 时走自动发现，找不到唯一候选即写入失败状态。F5 有预算和超时，F6 保持可取消的不限时采集。客户端更新后必须重新确认哈希与布局，未知版本不会猜测调用入口。`profiles/nte-sdk-runtime.json` 记录当前版本 `ProcessEvent` 入口的虚表项与代码证据；SDK 生成器仅在模块指纹匹配时采用它，`tools/verify_sdk_runtime.py` 可离线复现该核对。
+`profiles/nte-ue5.ini` 是版本无关基线；`aes/gameplay/friend/character` 模式文件通过 `extends=nte-ue5.ini` 覆盖少量开关。C++ 与 Python 采用一致的同目录继承、重复键拒绝和循环深度限制。
 
-### 客户端版本更新
+启动时计算当前进程模块的 SHA-256；与 `profiles/.current_build.ini` 一致时加载缓存，并再次检查全局对象、属性/函数布局、字节签名和虚表槽。没有完整缓存、摘要变化或复验失败时自动扫描。模式开关保持原值，每项功能独立启用或降级。
 
-2026-11-28 安装文件 SHA-256 为 `c3d9eecfb1854cb22e83c05ac592786123a06a573e3b73eea6f3a4dbc7bd0ff3`。五份 `nte-ue5*.ini` 已切换到该文件指纹。首先将旧 RVA 清零重新发现，再以 105,830 个实机对象和 193,716 个属性验证布局，确认名称池 `0x102aae00`、对象数组 `0x1038ef70`，已写回配置。配置的入口每次采集仍须通过 UObject/Class 样本校验；文件指纹相符本身不代表布局通过。
+ProcessEvent 检查根 UObject 虚表 40–120 槽，沿指令边界验证 FunctionFlags 原生位、ParmsSize 读取和参数寄存器别名，仅接受唯一候选；Actor/HTPlayerState 槽须位于模块可执行节，并通过同义语义或调用根入口验证。角色加载从已验证反射 UFunction 的 Func 读取两个真实入口，同时核对参数 Schema 和对象身份。F8 仅使用已验证槽及 RPC 参数 Schema，失败状态写入采样状态文件。
 
-新版 `ProcessEvent` 已以实际根对象虚表及代码证据验证为第 76 项、RVA `0x18d4f80`；`nte-sdk-runtime.json` 采用新哈希，SDK 已恢复该版本绑定。NetworkVersion getter/Hello 为 `0x1641700` / `0x60a77b0`，实机签名和 RIP 目标校验通过，本次缓存尚未初始化，值保持未知。F8 专用 RPC 采样和角色主动装载入口仍未重新确认，保持关闭；其他功能按原有开关及各自状态文件验收。
+NetworkVersion 在模块可执行范围搜索严格 Getter / Hello 字节对，交叉验证 call 目标和相邻数据缓存，数据必须位于可读非可执行 PE 节。初始化前值保持未知；不主动调用引擎，不猜值。独立 `--network-version-only` 同样走自动扫描和当前缓存。
 
-下次更新可先生成一份独立配置，再检查差异：
+可选 RPC ID、RepIndex、复制条件、RepNotify 通过独立服务标志、ClassReps、FRepLayout 或反射回调样本交叉验证；样本不足、歧义或检查失败时标为未验证并省略。它们不替代网络字段索引或复制 handle。
+
+成功反射同时写出 `dump_state.json` / `offsets.json` 与已验证运行时布局，SDK 生成器优先读取本次捕获结果；当前缓存只能作为同构建且有匹配虚表证据的后备。缓存以临时文件和原子替换发布，只有一份当前状态，不修改基线配置。
+
+## 唯一入口与保留策略
 
 ```powershell
-python tools/ebon_cli.py prepare-profile-update `
-  --exe 'C:/Program Files/Neverness To Everness/Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe' `
-  --profile profiles/nte-ue5.ini `
-  --out profiles/nte-ue5-next.ini
+.\run_inject.bat
+.\run_inject.bat sdk --seconds 1200
+.\run_inject.bat aes
+.\run_inject.bat gameplay
+.\run_inject.bat friend
+.\run_inject.bat friend-arm --capture out/reflection/<好友采集>
+.\run_inject.bat character --character 1090 --source out/reflection/<采集>/resources/res_1
+python tools/ebon_cli.py prune-outputs
 ```
 
-此命令只读 EXE，确认模块名称和 x64 PE32+ 头，计算完整文件指纹；保留布局模板、输出目录和热键设置，清除所有旧 RVA、虚表项、函数前缀及依赖它们的开关。原配置不变，新配置明确标记 `runtime_validation_required`。同一指纹无需重复更新。
+入口自动调用 `ensure_native_build.ps1 -OutputDirectory build` 检查源码时间。需编译而游戏/Dumper 正运行时，输出改到 `build-test/run-<唯一标识>`，本次启动使用该目录；停止运行后再次调用入口会更新默认 `build/`。不会改写客户端安装目录。
 
-采集器将文件校验结果独立写入 `module_validation.json`，包含配置路径、模块路径及预期/实际 SHA-256。指纹不符时仍停止采集，日志会给出两份指纹；通过后仍须等待 `dump_state.json` 的 `success`、`layout_verified` 和 `property_layout_verified`。
+SDK 先完整生成到 staging，验证成功后替换 `out/sdk/CppSDK`，随后删除临时旧备份。替换失败会回滚；固定目录被锁时保留完整 `ready_*` 并警告，实际路径以 `sdk_body_state.json` 为准。采集目录按修改时间保留最近三次；显式保护当前目录，跳过活动 PID、目录链接及不含合法状态文件的目录。占用导致删除失败时警告并继续。
 
 ## 已知边界
 

@@ -40,7 +40,7 @@ def _field(values, name):
     return None
 
 
-def _configuration(capture, entry, header):
+def _configuration(capture, entry, header, by_object=None):
     missing, abilities = [], []
     for field in ('GrantedAbilities', 'PassiveAbilities'):
         values = _field(header.get('values'), field)
@@ -59,13 +59,35 @@ def _configuration(capture, entry, header):
     weapons = _field(header.get('values'), 'DefaultWeaponList')
     if not isinstance(weapons, list) or any(_reference(value) is None for value in weapons):
         missing.append('DefaultWeaponList_not_observed')
+    weapon_classes = [path for w in weapons if (path := _reference(w))] if isinstance(weapons, list) else []
+    weapon_source = 'DefaultWeaponList' if isinstance(weapons, list) else None
+    current = _field(header.get('values'), 'CurrentWeapon')
+    if isinstance(weapons, list) and not weapons and current is not None:
+        current_path = _reference(current)
+        weapon_entry = (by_object or {}).get(current_path)
+        weapon, _ = _body(capture, weapon_entry) if weapon_entry else (None, None)
+        if (weapon and weapon.get('kind') == 'RuntimeActor' and not weapon.get('is_default')
+                and isinstance(weapon.get('class'), str) and weapon['class'].startswith('/Game/')
+                and all(_reference(_field(weapon.get('values'), key)) == header['object']
+                        for key in ('Owner', 'OwnerCharacter'))):
+            weapon_classes.append(weapon['class'])
+            weapon_source = 'CurrentWeapon'
+        else:
+            missing.append('CurrentWeapon_ownership_not_observed')
     path = capture / entry['file']
     with path.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     return dict(object=entry['object'], file=entry['file'], sha256=digest,
                 is_default=header.get('is_default') is True, kind=header.get('kind'),
-                abilities=abilities, weapon_classes=[_reference(w) for w in weapons or []]
-                if isinstance(weapons, list) else [], missing=missing, complete=not missing)
+                abilities=abilities, weapon_classes=weapon_classes, weapon_source=weapon_source,
+                missing=missing, complete=not missing)
+
+
+def supported_configurations(configurations, complete_weapon_classes):
+    observes_weapon = any(body['weapon_classes'] or 'CurrentWeapon_ownership_not_observed' in body['missing']
+                          for body in configurations if not body['is_default'])
+    return [body for body in configurations if body['complete'] and (body['weapon_classes'] or not observes_weapon)
+            and all(weapon in complete_weapon_classes for weapon in body['weapon_classes'])]
 
 
 def audit_character_captures(captures, character, *, include_network=True):
@@ -107,6 +129,7 @@ def audit_character_captures(captures, character, *, include_network=True):
         classes = {row['path'] for row in _rows(type_path) if row.get('kind') == 'class'} if type_path.is_file() else None
         configurations = []
         if target:
+            by_object = {entry['object']: entry for entry in entries}
             for entry in entries:
                 # Runtime actor paths may omit the character key; select them
                 # by their manifest class, then verify the full body class.
@@ -116,7 +139,7 @@ def audit_character_captures(captures, character, *, include_network=True):
                 if header and header.get('class') == target:
                     if next(rows, None) is not None:
                         raise CodegenError('character object body contains extra records')
-                    configurations.append(_configuration(capture, entry, header))
+                    configurations.append(_configuration(capture, entry, header, by_object))
         network = None
         if include_network and (reflection / 'network_metadata.json').is_file():
             network = build_coverage_report(reflection)
@@ -143,8 +166,8 @@ def audit_character_captures(captures, character, *, include_network=True):
         weapon_layouts = [layout for layout in layouts if layout['owner_class'] in weapon_classes]
         # Each configuration is evaluated on its own, never by joining partial
         # default/runtime bodies or observations from different captures.
-        supported = [body for body in configured if all(any(layout['owner_class'] == weapon
-                     and layout['status'] == 'complete' for layout in weapon_layouts) for weapon in body['weapon_classes'])]
+        supported = supported_configurations(configurations, {row['owner_class'] for row in weapon_layouts
+                                                              if row['status'] == 'complete'})
         if include_network and configured and not supported:
             missing.append('exact_weapon_layout_not_observed')
         if state.get('success') is not True:
