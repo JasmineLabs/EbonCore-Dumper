@@ -7,14 +7,25 @@ returns raw chunks; cooked package reconstruction requires a separate tool.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import struct
 from dataclasses import asdict, dataclass
 import tempfile
+import threading
 from typing import Callable, Iterator
+import weakref
 import zlib
+
+try:
+    from Crypto.Cipher import AES as _PYCRYPTO_AES
+except ImportError:
+    _PYCRYPTO_AES = None
+
+
+_AES_TLS = threading.local()
 
 
 MAX_INDEX = 256 * 1024 * 1024
@@ -25,6 +36,68 @@ UTOC_MAGIC = b"-==--==--==--==-"
 
 class ContainerError(ValueError):
     """Unsupported, encrypted, malformed, or inconsistent container data."""
+
+
+def _close_handle_map(handles: dict, lock: threading.Lock) -> None:
+    with lock:
+        streams = list(handles.values())
+        handles.clear()
+    for stream, _ in streams:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+class _HandlePool:
+    """Thread-safe pool of read-only container streams closed on exit or GC."""
+    def __init__(self, persistent: bool = False) -> None:
+        self._persistent = persistent
+        self._lock = threading.Lock()
+        self._handles: dict[tuple[int, str], tuple[object, int]] = {}
+        self._finalizer = weakref.finalize(self, _close_handle_map, self._handles, self._lock)
+
+    def set_persistent(self, persistent: bool) -> None:
+        self._persistent = persistent
+        if not persistent:
+            self.close()
+
+    def read_at(self, path: Path, offset: int, size: int, maximum: int = MAX_INDEX) -> bytes:
+        if not 0 <= size <= maximum or offset < 0:
+            raise ContainerError("container range out of bounds or above size limit")
+        if not self._persistent:
+            return _read_at(path, offset, size, maximum)
+        key = (threading.get_ident(), str(path))
+        with self._lock:
+            entry = self._handles.get(key)
+        if entry is None:
+            stream = path.open("rb")
+            try:
+                file_size = os.fstat(stream.fileno()).st_size
+            except Exception:
+                stream.close()
+                raise
+            with self._lock:
+                prev = self._handles.get(key)
+                if prev is None:
+                    self._handles[key] = (stream, file_size)
+                else:
+                    stream.close()
+                    stream, file_size = prev
+        else:
+            stream, file_size = entry
+        if offset + size > file_size:
+            raise ContainerError("container range out of bounds or above size limit")
+        stream.seek(offset)
+        data = stream.read(size)
+        if len(data) != size:
+            raise ContainerError("container changed or read was truncated")
+        return data
+
+    def close(self) -> None:
+        self._finalizer()
+        self._handles = {}
+        self._finalizer = weakref.finalize(self, _close_handle_map, self._handles, self._lock)
 
 
 class _Reader:
@@ -102,11 +175,15 @@ def _decrypt(data: bytes, key: bytes | None) -> bytes:
         raise ContainerError("encrypted container: supply its verified AES-256 key")
     if len(data) % 16:
         raise ContainerError("encrypted region is not aligned to 16 bytes")
-    try:
-        from Crypto.Cipher import AES
-    except ImportError as error:
-        raise ContainerError("AES requires optional pycryptodome; unencrypted inventory needs only Python") from error
-    return AES.new(key, AES.MODE_ECB).decrypt(data)
+    if _PYCRYPTO_AES is None:
+        raise ContainerError("AES requires optional pycryptodome; unencrypted inventory needs only Python")
+    cached = getattr(_AES_TLS, "cipher_entry", None)
+    if cached is None or cached[0] != key:
+        cipher = _PYCRYPTO_AES.new(key, _PYCRYPTO_AES.MODE_ECB)
+        _AES_TLS.cipher_entry = (key, cipher)
+    else:
+        cipher = cached[1]
+    return cipher.decrypt(data)
 
 
 def _hash_matches(data: bytes, digest: bytes, *, encrypted: bool = False) -> bool:
@@ -166,19 +243,40 @@ def _destination(source: Path, output_root: Path | str, relative: str) -> Path:
 
 
 def _write_output(destination: Path, data: bytes, overwrite: bool) -> None:
+    if not overwrite:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(destination, flags, 0o666)
+        except FileNotFoundError:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(destination, flags, 0o666)
+            except FileExistsError as error:
+                raise ContainerError("output already exists; enable overwrite explicitly") from error
+        except FileExistsError as error:
+            raise ContainerError("output already exists; enable overwrite explicitly") from error
+        try:
+            mv = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, mv[written:])
+        except Exception:
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    os.unlink(destination)
+                except OSError:
+                    pass
+            raise
+        os.close(fd)
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and not overwrite:
-        raise ContainerError("output already exists; enable overwrite explicitly")
     fd, name = tempfile.mkstemp(prefix=".ebon-", suffix=".part", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
-        if overwrite:
-            os.replace(name, destination)
-        else:
-            # hard-link publication is exclusive: no accidental overwrite race.
-            os.link(name, destination)
-            os.unlink(name)
+        os.replace(name, destination)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -200,8 +298,11 @@ def _decompress(method: str, data: bytes, expected: int, callback=None) -> bytes
     elif callback is not None:
         output = callback(method, data, expected)
     elif method.casefold() == "oodle":
-        from .oodle import OpenSourceOodleDecoder
-        output = OpenSourceOodleDecoder()(method, data, expected)
+        from .oodle import bundled_decoder
+        decoder = bundled_decoder()
+        if decoder is None:
+            raise ContainerError("Oodle decoder is missing; run build_native.bat or supply --oodle-dll")
+        output = decoder(method, data, expected)
     else:
         raise ContainerError(f"unsupported compression {method!r}; provide a compatible decompressor")
     if len(output) != expected:
@@ -232,6 +333,7 @@ class PakFile:
         self.path = Path(path).resolve()
         self.key = _key_bytes(key)
         self.decompressor = decompressor
+        self._handles = _HandlePool()
         self._entries: list[PakEntry] | None = None
         self.mount_point = ""
         self._nte_v12 = False
@@ -239,6 +341,17 @@ class PakFile:
         if self.decompressor is None and 'Oodle' in self._methods:
             from .oodle import bundled_decoder
             self.decompressor = bundled_decoder()
+
+    def close(self) -> None:
+        self._handles.close()
+
+    def __enter__(self):
+        self._handles.set_persistent(True)
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._handles.set_persistent(False)
+        self.close()
 
     def _footer(self) -> dict:
         size = self.path.stat().st_size
@@ -455,15 +568,16 @@ class PakFile:
         self._validate_entry(entry)
         if entry.compression == "None":
             read_size = (entry.size + 15) & ~15 if entry.encrypted else entry.size
-            data = _read_at(self.path, entry.offset + entry.header_size, read_size, max(max_bytes + 16, MAX_INDEX))
+            data = self._handles.read_at(self.path, entry.offset + entry.header_size, read_size, max(max_bytes + 16, MAX_INDEX))
             if entry.encrypted:
                 data = _decrypt(data, self.key)
             data = data[:entry.uncompressed_size]
         else:
             output = bytearray()
+            limit = max(max_bytes + 16, MAX_INDEX)
             for begin, end in entry.blocks:
                 length = end - begin
-                data = _read_at(self.path, begin, (length + 15) & ~15 if entry.encrypted else length, max(max_bytes + 16, MAX_INDEX))
+                data = self._handles.read_at(self.path, begin, (length + 15) & ~15 if entry.encrypted else length, limit)
                 if entry.encrypted:
                     data = _decrypt(data, self.key)
                 expected = min(entry.block_size, entry.uncompressed_size - len(output))
@@ -488,11 +602,25 @@ class UtocFile:
     def __init__(self, path: str | Path, key: bytes | str | None = None, decompressor: Callable | None = None):
         self.path = Path(path).resolve()
         self.key, self.decompressor = _key_bytes(key), decompressor
+        self._handles = _HandlePool()
+        self._cache_lock = threading.Lock()
+        self._block_cache: OrderedDict[int, bytes] = OrderedDict()
         self._data = _read_at(self.path, 0, self.path.stat().st_size)
         self.info = self._header()
         if self.decompressor is None and 'Oodle' in self._methods:
             from .oodle import bundled_decoder
             self.decompressor = bundled_decoder()
+
+    def close(self) -> None:
+        self._handles.close()
+
+    def __enter__(self):
+        self._handles.set_persistent(True)
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._handles.set_persistent(False)
+        self.close()
 
     def _header(self) -> dict:
         reader = _Reader(self._data)
@@ -603,6 +731,40 @@ class UtocFile:
                 current = next_file
         return result
 
+    def _read_block(self, block_index: int, max_bytes: int) -> bytes:
+        block_size = self.info["compression_block_size"]
+        pos = self._blocks_offset + block_index * 12
+        packed_offset_size, packed_raw_method = struct.unpack_from("<QI", self._data, pos)
+        physical = packed_offset_size & ((1 << 40) - 1)
+        compressed_size = (packed_offset_size >> 40) & 0xFFFFFF
+        raw_size = packed_raw_method & 0xFFFFFF
+        method_index = packed_raw_method >> 24
+        if method_index >= len(self._methods) or raw_size > block_size or compressed_size > max_bytes:
+            raise ContainerError("invalid IoStore compression block")
+        with self._cache_lock:
+            cached = self._block_cache.get(block_index)
+            if cached is not None:
+                self._block_cache.move_to_end(block_index)
+                return cached
+        partition, physical = divmod(physical, self.info["partition_size"])
+        if partition >= self.info["partition_count"]:
+            raise ContainerError("invalid IoStore partition")
+        suffix = "" if partition == 0 else f"_s{partition}"
+        ucas = self.path.with_name(self.path.stem + suffix + ".ucas")
+        read_size = (compressed_size + 15) & ~15 if self.info["encrypted"] else compressed_size
+        try:
+            compressed = self._handles.read_at(ucas, physical, read_size, max(max_bytes + 16, MAX_INDEX))
+        except FileNotFoundError as error:
+            raise ContainerError(f"missing IoStore partition {ucas.name}") from error
+        if self.info["encrypted"]:
+            compressed = _decrypt(compressed, self.key)
+        block = _decompress(self._methods[method_index], compressed[:compressed_size], raw_size, self.decompressor)
+        with self._cache_lock:
+            self._block_cache[block_index] = block
+            if len(self._block_cache) > 256:
+                self._block_cache.popitem(last=False)
+        return block
+
     def read_chunk(self, index: int, max_bytes: int = 512 * 1024 * 1024) -> bytes:
         if not 0 <= index < self._count:
             raise ContainerError("invalid chunk index")
@@ -612,36 +774,18 @@ class UtocFile:
         if length > max_bytes:
             raise ContainerError("chunk exceeds maximum extraction size")
         block_size = self.info["compression_block_size"]
-        output = bytearray()
         first, last = offset // block_size, (offset + length + block_size - 1) // block_size
         if last > self._block_count:
             raise ContainerError("chunk exceeds compression stream")
-        for block_index in range(first, last):
-            r = _Reader(self._data, self._blocks_offset + block_index * 12)
-            raw = r.read(12)
-            packed_offset_size = int.from_bytes(raw[:8], "little")
-            packed_raw_method = int.from_bytes(raw[8:12], "little")
-            physical = packed_offset_size & ((1 << 40) - 1)
-            compressed_size = (packed_offset_size >> 40) & 0xFFFFFF
-            raw_size = packed_raw_method & 0xFFFFFF
-            method_index = packed_raw_method >> 24
-            if method_index >= len(self._methods) or raw_size > block_size or compressed_size > max_bytes:
-                raise ContainerError("invalid IoStore compression block")
-            partition, physical = divmod(physical, self.info["partition_size"])
-            if partition >= self.info["partition_count"]:
-                raise ContainerError("invalid IoStore partition")
-            suffix = "" if partition == 0 else f"_s{partition}"
-            ucas = self.path.with_name(self.path.stem + suffix + ".ucas")
-            read_size = (compressed_size + 15) & ~15 if self.info["encrypted"] else compressed_size
-            try:
-                compressed = _read_at(ucas, physical, read_size, max(max_bytes + 16, MAX_INDEX))
-            except FileNotFoundError as error:
-                raise ContainerError(f"missing IoStore partition {ucas.name}") from error
-            if self.info["encrypted"]:
-                compressed = _decrypt(compressed, self.key)
-            output.extend(_decompress(self._methods[method_index], compressed[:compressed_size], raw_size, self.decompressor))
         relative = offset - first * block_size
-        data = bytes(output[relative:relative + length])
+        if last - first == 1:
+            block = self._read_block(first, max_bytes)
+            data = block[relative:relative + length]
+        else:
+            output = bytearray()
+            for block_index in range(first, last):
+                output.extend(self._read_block(block_index, max_bytes))
+            data = bytes(output[relative:relative + length])
         if len(data) != length:
             raise ContainerError("raw chunk size differs from TOC")
         return data

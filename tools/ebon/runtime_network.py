@@ -22,9 +22,23 @@ class CapturedMemory:
             for page in range(address//4096,(address+size-1)//4096+1):self.pages.setdefault(page,[]).append(entry)
 
     def read(self,address,size):
+        if size<=0:return b''
+        page_entries=self.pages.get(address>>12)
+        if page_entries:
+            end_addr=address+size
+            best=None
+            best_end=-1
+            for r in page_entries:
+                r_end=r[0]+r[2]
+                if r[0]<=address<r_end and end_addr<=r_end and r_end>best_end:
+                    best=r;best_end=r_end
+            if best is not None:
+                start,offset,_=best
+                pos=offset+address-start
+                return self.data[pos:pos+size]
         result=bytearray()
         while size:
-            matches=[r for r in self.pages.get(address//4096,[]) if r[0]<=address<r[0]+r[2]]
+            matches=[r for r in self.pages.get(address>>12,()) if r[0]<=address<r[0]+r[2]]
             if not matches:raise KeyError(hex(address))
             start,offset,length=max(matches,key=lambda r:r[0]+r[2])
             n=min(size,start+length-address)
@@ -44,12 +58,20 @@ class CapturedMemory:
 
 
 class RuntimeReplay:
-    def __init__(self,capture):
+    def __init__(self,capture,*,owners=None,objects=None,state=None):
         self.capture=Path(capture);self.memory=CapturedMemory(capture)
-        self.state=json.loads((self.capture/'dump_state.json').read_text(encoding='utf-8'))
-        with (self.capture/'types.jsonl').open(encoding='utf-8') as stream:owners=[json.loads(l) for l in stream]
-        with (self.capture/'objects.jsonl').open(encoding='utf-8') as stream:objects=[json.loads(l) for l in stream]
-        self.class_indices={o['index']:o for o in objects if o['class']=='Class' or 'GeneratedClass' in o['class']}
+        self.state=state if state is not None else json.loads((self.capture/'dump_state.json').read_text(encoding='utf-8'))
+        if owners is None:
+            with (self.capture/'types.jsonl').open(encoding='utf-8') as stream:owners=[json.loads(l) for l in stream]
+        if objects is None:
+            with (self.capture/'objects.jsonl').open(encoding='utf-8') as stream:
+                self.class_indices={}
+                for l in stream:
+                    if '"Class"' in l or 'GeneratedClass' in l:
+                        o=json.loads(l)
+                        if o['class']=='Class' or 'GeneratedClass' in o['class']:self.class_indices[o['index']]=o
+        else:
+            self.class_indices={o['index']:o for o in objects if o['class']=='Class' or 'GeneratedClass' in o['class']}
         self.classes={t['path']:t for t in owners if t['kind']=='class' and t.get('complete') is not False}
         self.class_addresses={int(t['address'],0):t for t in self.classes.values()}
         self.fields,self.by_path=network_fields(owners)
@@ -145,29 +167,54 @@ class RuntimeReplay:
 
     def scan(self):
         caches={};layouts={};m=self.memory;array_candidates=[];owner_positions=[]
+        class_indices=self.class_indices;class_addresses=self.class_addresses;fields=self.fields
+        mv=memoryview(m.data)
+        unpack_i2=struct.Struct('<ii').unpack_from
+        unpack_q=struct.Struct('<Q').unpack_from
+        unpack_cand=struct.Struct('<iiQii').unpack_from
         for address,offset,size in m.blocks:
-            block=m.data[offset:offset+size]
-            # Deduplicated ranges can start mid-pointer. Align by virtual
-            # address and join adjacent saved blocks for boundary records.
-            for pos in range((-address)&7,size,8):
+            block=mv[offset:offset+size]
+            align_start=(-address)&7
+            n_fast=max(0,(size-32-align_start)//8)
+            if n_fast>0:
+                span=block[align_start:align_start+n_fast*8]
+                qview=span.cast('Q')
+                for idx,pointer in enumerate(qview):
+                    pos=align_start+idx*8
+                    index,serial=unpack_i2(block,pos+16)
+                    if index in class_indices and 0<serial<0x40000000:
+                        cache=self.cache(address+pos)
+                        if cache and cache['entries']:
+                            cache['class']=cache.pop('class_');caches[address+pos]=cache
+                    if pointer in class_addresses:
+                        owner_positions.append((address+pos,class_addresses[pointer]['path']))
+                    if pointer>=65536 and not (pointer&7):
+                        n,capacity,cmds,nc,cc=unpack_cand(block,pos+8)
+                        if 1<=n<=8192 and n<=capacity<=65536 and cmds>=65536 and not (cmds&7) and 1<=nc<=8192 and nc<=cc<=65536:
+                            try:
+                                ptr,n=m.array(address+pos);cmds,nc=m.array(address+pos+16)
+                                if m.u64(ptr)&~1 in fields:array_candidates.append(address+pos)
+                            except (KeyError,ValueError,struct.error):pass
+            tail_start=align_start+n_fast*8
+            for pos in range(tail_start,size,8):
                 try:
-                    if pos+24<=size:index,serial=struct.unpack_from('<ii',block,pos+16)
+                    if pos+24<=size:index,serial=unpack_i2(block,pos+16)
                     else:index=m.i32(address+pos+16);serial=m.i32(address+pos+20)
-                    if index in self.class_indices and 0<serial<0x40000000:
+                    if index in class_indices and 0<serial<0x40000000:
                         cache=self.cache(address+pos)
                         if cache and cache['entries']:
                             cache['class']=cache.pop('class_');caches[address+pos]=cache
                 except KeyError:pass
-                try:pointer=struct.unpack_from('<Q',block,pos)[0] if pos+8<=size else m.u64(address+pos)
+                try:pointer=unpack_q(block,pos)[0] if pos+8<=size else m.u64(address+pos)
                 except KeyError:continue
-                if pointer in self.class_addresses:owner_positions.append((address+pos,self.class_addresses[pointer]['path']))
+                if pointer in class_addresses:owner_positions.append((address+pos,class_addresses[pointer]['path']))
                 if pointer<65536 or pointer&7:continue
                 if pos+32<=size:
-                    n,capacity,cmds,nc,cc=struct.unpack_from('<iiQii',block,pos+8)
+                    n,capacity,cmds,nc,cc=unpack_cand(block,pos+8)
                     if not 1<=n<=8192 or not n<=capacity<=65536 or cmds<65536 or cmds&7 or not 1<=nc<=8192 or not nc<=cc<=65536:continue
                 try:
                     ptr,n=m.array(address+pos);cmds,nc=m.array(address+pos+16)
-                    if m.u64(ptr)&~1 in self.fields:array_candidates.append(address+pos)
+                    if m.u64(ptr)&~1 in fields:array_candidates.append(address+pos)
                 except (KeyError,ValueError,struct.error):pass
         # Empty cache headers are meaningful only when reached from an
         # observed child, not as unrelated zero-filled memory patterns.

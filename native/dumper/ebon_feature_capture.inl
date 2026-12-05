@@ -199,8 +199,10 @@ void capturePriorities(){
     const auto characterMax=(std::size_t)option("resource_character_max_objects",1024,1,65536);
     const auto maxDepth=(unsigned)option("resource_dependency_depth",8,1,64);
     const auto focus=config_.text("resource_character_focus");
-    std::map<std::string,const Object*> byPath;
-    std::map<std::uint64_t,const Object*> defaults;
+    std::unordered_map<std::string,const Object*> byPath;
+    std::unordered_map<std::uint64_t,const Object*> defaults;
+    byPath.reserve(reflection_.objects.size());
+    defaults.reserve(types_.size());
     std::vector<const Object*> menu;
     std::vector<const Object*> maps;
     std::vector<const Object*> characters;
@@ -223,11 +225,12 @@ void capturePriorities(){
         }
     }
     captureReferences_=true;
-    std::map<std::string,std::vector<std::size_t>> referenceIndices;
+    std::unordered_map<std::string,std::vector<std::size_t>> referenceIndices;
     struct Stage {std::size_t visited=0,depthLimited=0;bool limited=false;};
     const auto runStage=[&](const std::vector<const Object*>& seeds,std::size_t limit,bool battleStage,bool reserveRoots=false){
         Stage stage;
-        std::vector<std::pair<const Object*,unsigned>> queue;std::set<std::string> queued;
+        std::vector<std::pair<const Object*,unsigned>> queue;std::unordered_set<std::string> queued;
+        queued.reserve(std::min<std::size_t>(limit,4096));
         const auto enqueue=[&](const Object& object,unsigned depth){
             if(types_.count(object.address)||queued.count(object.path))return;
             if(queue.size()>=limit){stage.limited=true;return;}

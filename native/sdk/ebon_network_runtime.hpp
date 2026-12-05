@@ -1,5 +1,7 @@
 #pragma once
 #include "../common/ebon_common.hpp"
+#include <unordered_map>
+#include <unordered_set>
 
 namespace ebon {
 struct NetworkRuntimeClass {std::uint64_t address=0;std::int32_t index=-1;std::string path,super;};
@@ -39,14 +41,16 @@ class NetworkRuntimeDecoder {
     const MemoryReader& memory_;
     const std::map<std::uint64_t,NetworkRuntimeClass>& classes_;
     const std::map<std::uint64_t,NetworkRuntimeField>& fields_;
-    std::map<std::int32_t,const NetworkRuntimeClass*> classIndices_;
-    std::map<std::string,const NetworkRuntimeClass*> classPaths_;
+    std::unordered_map<std::uint64_t,const NetworkRuntimeClass*> fastClasses_;
+    std::unordered_map<std::uint64_t,const NetworkRuntimeField*> fastFields_;
+    std::unordered_map<std::int32_t,const NetworkRuntimeClass*> classIndices_;
+    std::unordered_map<std::string,const NetworkRuntimeClass*> classPaths_;
     const std::function<void()>& check_;
     template<class T> bool get(std::uint64_t a,T& v)const{return memory_.get(a,v);}
     template<class T> T value(std::uint64_t a)const{T v{};get(a,v);return v;}
-    const NetworkRuntimeField* field(std::uint64_t a)const {auto it=fields_.find(a&~std::uint64_t(1));return it==fields_.end()?nullptr:&it->second;}
+    const NetworkRuntimeField* field(std::uint64_t a)const {auto it=fastFields_.find(a&~std::uint64_t(1));return it==fastFields_.end()?nullptr:it->second;}
     bool belongs(const std::string& owner,const NetworkRuntimeClass& cls)const {
-        auto path=cls.path;std::set<std::string> seen;
+        auto path=cls.path;std::unordered_set<std::string> seen;
         while(!path.empty()&&seen.size()<64&&seen.insert(path).second){
             if(path==owner)return true;
             auto it=classPaths_.find(path);
@@ -65,14 +69,18 @@ class NetworkRuntimeDecoder {
     }
     std::string raw(std::uint64_t address,unsigned size)const {
         std::vector<std::uint8_t> bytes(size);if(!memory_.copy(address,bytes.data(),bytes.size()))return "null";
-        static const char digits[]="0123456789abcdef";std::string text;text.reserve(size*2);
-        for(auto b:bytes){text+=digits[b>>4];text+=digits[b&15];}return quote(text);
+        std::string out;out.reserve(size*2+2);out.push_back('"');appendHexBytes(out,bytes.data(),bytes.size());out.push_back('"');return out;
     }
 public:
     NetworkRuntimeDecoder(const MemoryReader& memory,const std::map<std::uint64_t,NetworkRuntimeClass>& classes,
                           const std::map<std::uint64_t,NetworkRuntimeField>& fields,const std::function<void()>& check)
         :memory_(memory),classes_(classes),fields_(fields),check_(check){
-            for(const auto& p:classes){classIndices_[p.second.index]=&p.second;classPaths_[p.second.path]=&p.second;}
+            fastClasses_.reserve(classes.size());
+            classIndices_.reserve(classes.size());
+            classPaths_.reserve(classes.size());
+            fastFields_.reserve(fields.size());
+            for(const auto& p:classes){fastClasses_[p.first]=&p.second;classIndices_[p.second.index]=&p.second;classPaths_[p.second.path]=&p.second;}
+            for(const auto& p:fields){fastFields_[p.first]=&p.second;}
         }
     std::string decodeCache(std::uint64_t address,NetworkRuntimeCacheRecord* decoded=nullptr)const {
         // FClassNetCache: FieldsBase, Super, weak Class, checksum, Fields.
@@ -182,10 +190,14 @@ public:
                               const NetworkScanLimits& limits={},
                               const std::function<void(const NetworkScanProgress&)>& onProgress={})const {
         const auto maxNodes=limits.maxNodes,maxQueuedNodes=limits.maxQueuedNodes,maxBytes=limits.maxBytes;
-        NetworkRuntimeResult result;std::set<std::uint64_t> cacheSeen,layoutSeen;
-        std::set<std::uint64_t> layoutProbed;
+        NetworkRuntimeResult result;
+        std::unordered_set<std::uint64_t> cacheSeen,layoutSeen,layoutProbed,fastObjects;
+        fastObjects.reserve(objects.size());
+        for(auto addr:objects)fastObjects.insert(addr);
         result.graphRetained=limits.retainGraph;
-        std::map<std::uint64_t,unsigned> queued,visited;
+        std::unordered_map<std::uint64_t,unsigned> queued,visited;
+        queued.reserve(std::min<std::size_t>(maxQueuedNodes,65536));
+        visited.reserve(std::min<std::size_t>(maxNodes,32768));
         // Store each address range once. Overlapping graph reads previously
         // consumed nearly half the evidence budget without adding bytes.
         std::map<std::uint64_t,std::uint64_t> covered;
@@ -255,14 +267,18 @@ public:
             // header probes separately require their full 48 bytes.
             for(unsigned off=0;off+8<=bytes.size();off+=8){
                 if((off&1023)==0&&!checkProgress())return result;
-                std::int32_t weakIndex=0,serial=0;
-                if(off+48<=bytes.size()){std::memcpy(&weakIndex,bytes.data()+off+16,4);std::memcpy(&serial,bytes.data()+off+20,4);}
+                std::int32_t weakIndex=0,serial=0,cacheFieldCount=0;
+                if(off+48<=bytes.size()){
+                    std::memcpy(&weakIndex,bytes.data()+off+16,4);
+                    std::memcpy(&serial,bytes.data()+off+20,4);
+                    std::memcpy(&cacheFieldCount,bytes.data()+off+40,4);
+                }
                 // An empty standalone header has too little evidence to be a
                 // cache. Empty ancestors are accepted only through a validated
                 // nonempty child's Super link below.
-                if(serial>0&&classIndices_.count(weakIndex)&&value<std::int32_t>(node.address+off+40)>0){
+                if(serial>0&&cacheFieldCount>0&&classIndices_.count(weakIndex)){
                     auto address=node.address+off;
-                    std::set<std::uint64_t> chain;
+                    std::unordered_set<std::uint64_t> chain;
                     for(unsigned depth=0;address&&depth<64&&chain.insert(address).second;++depth){
                         if(cacheSeen.count(address))break;
                         NetworkRuntimeCacheRecord record;
@@ -278,7 +294,7 @@ public:
                     }
                 }
                 std::uint64_t pointer=0;std::memcpy(&pointer,bytes.data()+off,8);
-                if(classes_.count(pointer)&&node.depth>0){
+                if(pointer>=0x10000&&node.depth>0&&fastClasses_.count(pointer)){
                     // Owner need not be first: inspect nearby object starts.
                     for(unsigned back=0;back<=256&&back<=off;back+=8){
                         const auto address=node.address+off-back;
@@ -304,7 +320,7 @@ public:
                     }
                 }
                 if(node.depth>=limits.maxDepth||queue.size()>=maxQueuedNodes||pointer<0x10000||pointer>=0x0000800000000000ull||(pointer&7)||
-                   (pointer>=module.base&&pointer<module.base+module.size)||classes_.count(pointer)||objects.count(pointer)||field(pointer))continue;
+                   (pointer>=module.base&&pointer<module.base+module.size)||fastClasses_.count(pointer)||fastObjects.count(pointer)||field(pointer))continue;
                 unsigned size=512;
                 std::int32_t count=0,capacity=0;
                 if(off+16<=bytes.size()){std::memcpy(&count,bytes.data()+off+8,4);std::memcpy(&capacity,bytes.data()+off+12,4);}

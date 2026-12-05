@@ -267,6 +267,20 @@ class OodleProcessTests(unittest.TestCase):
         result=subprocess.run([str(helper),'--size','-1'],input=b'',capture_output=True,timeout=5)
         self.assertNotEqual(result.returncode,0)
 
+    @unittest.skipUnless(os.name=='nt', 'Windows native helper')
+    def test_bundled_oodle_dll_decodes_and_rejects_invalid_streams(self):
+        from tools.ebon.oodle import BundledOodleDllDecoder
+        root=Path(__file__).resolve().parents[1]
+        dll=Path(os.environ.get('EBON_TEST_BUILD_DIR',root/'build'))/'EbonOodleDecode.dll'
+        if not dll.is_file():self.skipTest('build EbonOodleDecode.dll')
+        decoder=BundledOodleDllDecoder(dll)
+        payload=b'Oodle DLL block preserves binary bytes\0\xff'*19
+        self.assertEqual(decoder('Oodle',b'\xcc\x06'+payload,len(payload)),payload)
+        for data in (b'',b'broken stream',b'\xcc\x06'+payload+b'extra'):
+            with self.subTest(data=data[:8]),self.assertRaises(ContainerError):
+                decoder('Oodle',data,len(payload))
+        self.assertEqual(decoder('Oodle',b'',0),b'')
+
 
 if __name__ == "__main__":
     unittest.main()

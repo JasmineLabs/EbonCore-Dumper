@@ -86,7 +86,7 @@ echo [12/13] EbonCharacterLoaderSelfTest.exe
 cl %EBON_CFLAGS% %EBON_OBJ%EbonCharacterLoaderSelfTest.obj native\sdk\EbonCharacterLoaderSelfTest.cpp /Fe:%EBON_OUT%\EbonCharacterLoaderSelfTest.exe
 if errorlevel 1 goto :failed
 
-echo [13/13] EbonOodleDecode.exe
+echo [13/14] EbonOodleDecode.exe
 cl %EBON_CFLAGS% /DNDEBUG /Dmain=ooz_upstream_main /FIsys/stat.h /c /Fo:%EBON_BUILD_DIR%\obj\ooz_kraken.obj third_party\ooz\kraken.cpp
 if errorlevel 1 goto :failed
 cl %EBON_CFLAGS% /DNDEBUG /c /Fo:%EBON_BUILD_DIR%\obj\ooz_lzna.obj third_party\ooz\lzna.cpp
@@ -94,6 +94,10 @@ if errorlevel 1 goto :failed
 cl %EBON_CFLAGS% /DNDEBUG /c /Fo:%EBON_BUILD_DIR%\obj\ooz_bitknit.obj third_party\ooz\bitknit.cpp
 if errorlevel 1 goto :failed
 cl %EBON_CFLAGS% %EBON_OBJ%EbonOodleDecode.obj native\oodle\EbonOodleDecode.cpp %EBON_BUILD_DIR%\obj\ooz_kraken.obj %EBON_BUILD_DIR%\obj\ooz_lzna.obj %EBON_BUILD_DIR%\obj\ooz_bitknit.obj /Fe:%EBON_OUT%\EbonOodleDecode.exe
+if errorlevel 1 goto :failed
+
+echo [14/14] EbonOodleDecode.dll
+cl %EBON_CFLAGS% /DEBON_OODLE_DLL /LD %EBON_OBJ%EbonOodleDecodeDll.obj native\oodle\EbonOodleDecode.cpp %EBON_BUILD_DIR%\obj\ooz_kraken.obj %EBON_BUILD_DIR%\obj\ooz_lzna.obj %EBON_BUILD_DIR%\obj\ooz_bitknit.obj /Fe:%EBON_OUT%\EbonOodleDecode.dll
 if errorlevel 1 goto :failed
 
 echo [ok] targets written to %EBON_BUILD_DIR%

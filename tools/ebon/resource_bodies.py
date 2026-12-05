@@ -1,10 +1,13 @@
 """Export existing F10 payloads as separate files, leaving indexes metadata-only."""
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import time
 
@@ -145,7 +148,6 @@ class ResourceBodyExporter:
         if self.metadata_bytes + len(data) > self.limits.max_manifest_mb * 1024 * 1024:
             raise ContainerError("resource body metadata byte budget exceeded")
         stream.write(data)
-        stream.flush()
         self.metadata_bytes += len(data)
 
     def payload(self, relative: str):
@@ -179,9 +181,13 @@ class ResourceBodyExporter:
             count = 1
         return data, header, count, unresolved
 
-    def emit(self, record: dict | None, relative: str):
+    def emit(self, record: dict | None, relative: str, *, prefetched=None):
         self.checkpoint()
-        data, header, count, unresolved = self.payload(relative)
+        if prefetched is not None:
+            data, header, count, unresolved, digest = prefetched
+        else:
+            data, header, count, unresolved = self.payload(relative)
+            digest = hashlib.sha256(data).hexdigest()
         orphan = record is None
         if orphan:
             record = {"object": header["object"], "class": header.get("class", header["kind"]),
@@ -218,7 +224,7 @@ class ResourceBodyExporter:
             self.payload_bytes += len(data)
         record = {**record, "file": canonical, "source_file": relative, "categories": groups,
                   "records": count, "source_records": record.get("records"), "bytes": len(data),
-                  "sha256": hashlib.sha256(data).hexdigest(), "indexed_in_source": not orphan,
+                  "sha256": digest, "indexed_in_source": not orphan,
                   "unresolved": max(unresolved, reported_unresolved),
                   "partial": orphan or count != record.get("records") or bool(record.get("partial"))}
         self.line(self.manifest, record)
@@ -231,6 +237,9 @@ class ResourceBodyExporter:
         self.unresolved += record["unresolved"]
 
     def state(self, status: str, error=None) -> dict:
+        for stream in (getattr(self, "manifest", None), *getattr(self, "indexes", {}).values()):
+            if stream is not None and not stream.closed:
+                stream.flush()
         result = {"format": "EbonResourceBodies-v1", "status": status,
                   "success": self.resources > 0 and error is None, "source_capture": str(self.capture),
                   "source_capture_status": self.source_state.get("status"),
@@ -273,20 +282,37 @@ class ResourceBodyExporter:
             recovering = self.recover_interrupted and self.source_state.get("success") is not True
             try:
                 manifest = self.source_path("resource_manifest.jsonl")
-                if manifest.exists() or not recovering:
-                    source = stack.enter_context(manifest.open("rb"))
-                    def truncated_tail():
-                        self.errors.append({"file": "resource_manifest.jsonl", "reason": "truncated final record"})
-                    for record in _json_lines(source, 1024 * 1024, on_truncated_tail=truncated_tail if recovering else None):
-                        self.checkpoint()
-                        relative = record.get("file")
-                        if not isinstance(relative, str):
-                            raise ContainerError("resource index has no file path")
-                        relative = _relative_path(relative)
-                        if relative in seen:
-                            raise ContainerError("duplicate resource body in source manifest")
-                        seen.add(relative)
-                        self.emit(record, relative)
+                can_parallel = type(self).payload is ResourceBodyExporter.payload
+
+                def load_payload(rel: str):
+                    data, header, count, unresolved = self.payload(rel)
+                    return data, header, count, unresolved, hashlib.sha256(data).hexdigest()
+
+                with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+                    pending: deque = deque()
+                    if manifest.exists() or not recovering:
+                        source = stack.enter_context(manifest.open("rb"))
+                        def truncated_tail():
+                            self.errors.append({"file": "resource_manifest.jsonl", "reason": "truncated final record"})
+                        for record in _json_lines(source, 1024 * 1024, on_truncated_tail=truncated_tail if recovering else None):
+                            self.checkpoint()
+                            relative = record.get("file")
+                            if not isinstance(relative, str):
+                                raise ContainerError("resource index has no file path")
+                            relative = _relative_path(relative)
+                            if relative in seen:
+                                raise ContainerError("duplicate resource body in source manifest")
+                            seen.add(relative)
+                            if can_parallel:
+                                while len(pending) >= 16:
+                                    rec, rel, fut = pending.popleft()
+                                    self.emit(rec, rel, prefetched=fut.result())
+                                pending.append((record, relative, pool.submit(load_payload, relative)))
+                            else:
+                                self.emit(record, relative)
+                        while pending:
+                            rec, rel, fut = pending.popleft()
+                            self.emit(rec, rel, prefetched=fut.result())
                 # A timed-out table can contain valid rows but never reach index().
                 for path in sorted(self.source_path("data").rglob("*.jsonl")):
                     relative = path.relative_to(self.capture).as_posix()

@@ -2,6 +2,7 @@
 #include "../common/ebon_common.hpp"
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include "ebon_network_runtime.hpp"
 #include "ebon_code_evidence.hpp"
 
@@ -706,11 +707,13 @@ public:
             p.detail=propertyDetail(field,p.type,p.element,p.target,p.boolMask,0,&p.innerFields,type.path+"."+p.name,type.path);
             if(config_.number("sdk_live_capture",0)){
                 const auto extra=l_.propOffset+0x2c;
-                const auto extent=extra+((p.type=="ClassProperty"||p.type=="SoftClassProperty"||p.type=="EnumProperty"||p.type=="MapProperty")?16:8);
-                std::vector<std::uint8_t> raw((std::size_t)extent);
-                if(reader_->copy(field,raw.data(),raw.size())){
-                    std::ostringstream encoded;for(auto byte:raw)encoded<<std::hex<<std::setw(2)<<std::setfill('0')<<(unsigned)byte;
-                    p.headerEvidence=encoded.str();
+                const auto extent=(std::size_t)(extra+((p.type=="ClassProperty"||p.type=="SoftClassProperty"||p.type=="EnumProperty"||p.type=="MapProperty")?16:8));
+                std::uint8_t stackRaw[256]{};
+                if(extent<=sizeof(stackRaw)){
+                    if(reader_->copy(field,stackRaw,extent))p.headerEvidence=hexBytes(stackRaw,extent);
+                }else{
+                    std::vector<std::uint8_t> raw(extent);
+                    if(reader_->copy(field,raw.data(),raw.size()))p.headerEvidence=hexBytes(raw);
                 }
             }
             if(l_.propTarget>=0&&(p.type=="StructProperty"||p.type=="ObjectProperty"||p.type=="ClassProperty"||p.type=="EnumProperty")){std::uint64_t target=0;if(read(field,l_.propTarget,target)&&objectMap_.count(target))p.target=objectMap_.at(target).path;}
@@ -726,11 +729,16 @@ public:
                                std::vector<NetworkRuntimeField>* nested=nullptr,const std::string& fieldPath="",const std::string& fieldOwner="") {
         if(depth>=8)return "{}";
         const auto extra=l_.propOffset+0x2c;
-        auto result="{\"type\":"+quote(type)+",\"size\":"+std::to_string(size);
+        std::string result;result.reserve(256);
+        result+="{\"type\":";appendQuote(result,type);result+=",\"size\":";result+=std::to_string(size);
         std::int32_t fieldOffset=0,arrayDim=0;std::uint64_t flags=0;
         if(read(field,l_.propOffset,fieldOffset)&&read(field,l_.propArray,arrayDim)&&read(field,l_.propFlags,flags)&&
            fieldOffset>=0&&fieldOffset<=l_.maxTypeSize&&arrayDim>=1&&arrayDim<=65536){
-            result+=",\"address\":"+quote(hex(field))+",\"offset\":"+std::to_string(fieldOffset)+",\"element_size\":"+std::to_string(size)+",\"array_dim\":"+std::to_string(arrayDim)+",\"flags\":"+quote(hex(flags));
+            result+=",\"address\":\"";appendHex(result,field);
+            result+="\",\"offset\":";result+=std::to_string(fieldOffset);
+            result+=",\"element_size\":";result+=std::to_string(size);
+            result+=",\"array_dim\":";result+=std::to_string(arrayDim);
+            result+=",\"flags\":\"";appendHex(result,flags);result.push_back('"');
             if(nested&&depth)nested->push_back({field,fieldPath,fieldOwner,fieldOffset,false,size,arrayDim});
         }
         const auto targetMatches=[&](const Object& o){
@@ -853,12 +861,22 @@ public:
         if(functionLayoutVerified_)processEvent=discoverProcessEvent(mem_,module_,runtimeVtableRecords,l_.functionFlags,l_.functionParmsSize);
         else processEvent.status="function_layout_unverified";
         LivePageReader liveMem(mem_);
+        const std::size_t baseHeaderSize=(std::size_t)std::max({l_.objName+l_.nameNumber+4,l_.objClass+8,l_.objFlags+4,
+            l_.objIndex+4,l_.structSuper+8,l_.structFields+8,l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth});
+        const std::size_t fnHeaderSize=std::max(baseHeaderSize,(std::size_t)
+            std::max({l_.functionFlags+4,l_.functionParmsSize+2,l_.functionNative+8}));
+        std::vector<std::uint8_t> header,after;
+        header.reserve(fnHeaderSize);after.reserve(fnHeaderSize);
         std::size_t processed=0;
         for(const auto& o:objects){if((processed&127)==0){checkDeadline();report("types",processed,objects.size());}++processed;Type t;t.address=o.address;t.name=o.name;t.path=o.path;
             if(o.className=="Class"||o.className=="BlueprintGeneratedClass"||(o.className.size()>14&&o.className.substr(o.className.size()-14)=="GeneratedClass"))t.kind="class";
             else if(o.className=="ScriptStruct"||o.className=="UserDefinedStruct")t.kind="struct";else if(o.className=="Function"||o.className=="DelegateFunction"||o.className=="SparseDelegateFunction")t.kind="function";else if(o.className=="Enum"||o.className=="UserDefinedEnum")t.kind="enum";else continue;
             ++typeCandidates;
-            if(liveSdk){typePaths.emplace(t.path,true);liveMem.reset();}
+            if(liveSdk){
+                typePaths.emplace(t.path,true);
+                if((processed&511u)==0)liveMem.reset();
+                else liveMem.invalidateRange(o.address,t.kind=="function"?fnHeaderSize:baseHeaderSize);
+            }
             ReaderScope liveScope(reader_,liveSdk?static_cast<const MemoryReader*>(&liveMem):&mem_);
             if(liveSdk){
                 // Re-read each type and its fields through liveMem without clearing
@@ -872,15 +890,13 @@ public:
             }
             const auto errorStart=errors.size();
             const auto propertyStart=propertyCount;
-            std::vector<std::uint8_t> header;
+            bool haveHeader=false;
             if(liveSdk){
-                header.resize((std::size_t)std::max({l_.objName+l_.nameNumber+4,l_.objClass+8,l_.objFlags+4,
-                    l_.objIndex+4,l_.structSuper+8,l_.structFields+8,l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth}));
-                if(t.kind=="function")header.resize(std::max(header.size(),(std::size_t)
-                    std::max({l_.functionFlags+4,l_.functionParmsSize+2,l_.functionNative+8})));
+                header.resize(t.kind=="function"?fnHeaderSize:baseHeaderSize);
                 if(!reader_->copy(t.address,header.data(),header.size())){
                     excludedTypes.push_back(t.path+": unreadable live type header");continue;
                 }
+                haveHeader=true;
             }
             if(t.kind!="enum"){std::int32_t size=0;std::uint64_t super=0;if(read(t.address,l_.structSize,size)&&size>=0&&size<=l_.maxTypeSize)t.size=size;else {t.complete=false;errors.push_back("invalid UStruct size: "+t.path);}
                 std::uint32_t alignment=0;
@@ -906,8 +922,9 @@ public:
                 if(!read(t.address,l_.enumNames,data)||!read(t.address,l_.enumNames+8,n)||!read(t.address,l_.enumNames+12,capacity)||n<0||n>65536||capacity<n||capacity>1000000||(n&&!ptr(data))){t.complete=false;errors.push_back("invalid enum array: "+t.path);}
                 else for(int i=0;i<n;++i){auto at=data+(std::uint64_t)i*l_.enumStride;auto en=name(at,0);std::int64_t v=0;if(!plausible(en)||!reader_->get(at+8,v)){t.complete=false;errors.push_back("invalid enum item: "+t.path);break;}t.enumValues.push_back({en,v});}}
             if(liveSdk){
-                liveMem.reset();std::vector<std::uint8_t> after(header.size());
-                if(!reader_->copy(t.address,after.data(),after.size())||after!=header){
+                after.resize(header.size());
+                if(!reader_->copyUncached(t.address,after.data(),after.size())||after!=header){
+                    liveMem.reset();
                     t.complete=false;errors.push_back("type header changed while reading its fields: "+t.path);
                 }
             }
@@ -919,10 +936,14 @@ public:
             }
             if(t.kind=="class"||t.kind=="struct"){
                 const auto bytes=(std::size_t)std::max(l_.structSize+4,l_.structAlignment+l_.structAlignmentWidth);
-                std::vector<std::uint8_t> raw(bytes);
-                if(reader_->copy(t.address,raw.data(),raw.size())){
-                    std::ostringstream encoded;for(auto byte:raw)encoded<<std::hex<<std::setw(2)<<std::setfill('0')<<(unsigned)byte;
-                    t.headerEvidence=encoded.str();
+                if(haveHeader&&header.size()>=bytes){
+                    t.headerEvidence=hexBytes(header.data(),bytes);
+                }else if(bytes<=256){
+                    std::uint8_t raw[256]{};
+                    if(reader_->copy(t.address,raw,bytes))t.headerEvidence=hexBytes(raw,bytes);
+                }else{
+                    std::vector<std::uint8_t> raw(bytes);
+                    if(reader_->copy(t.address,raw.data(),raw.size()))t.headerEvidence=hexBytes(raw);
                 }
             }
             types.push_back(std::move(t));}
@@ -973,7 +994,6 @@ public:
         validateNetworkMetadata();
         if(beforeNetworkCollect)beforeNetworkCollect();
         if(includeNetwork&&config_.number("collect_network",1)!=0){
-            collectClassNetworkTables();
             collectRuntimeNetworkCaches();
             collectNetworkCodeEvidence();
             validateNetworkMetadata();
@@ -984,28 +1004,56 @@ public:
         std::sort(optionalUnresolved.begin(),optionalUnresolved.end());optionalUnresolved.erase(std::unique(optionalUnresolved.begin(),optionalUnresolved.end()),optionalUnresolved.end());
         return errors.empty()&&unresolved.empty();
     }
+    void appendPropertyJson(std::string& out,const Property& p)const {
+        out+="{\"kind\":\"property\",\"name\":";appendQuote(out,p.name);
+        out+=",\"address\":\"";appendHex(out,p.address);
+        out+="\",\"type\":";appendQuote(out,p.type);
+        out+=",\"offset\":";out+=std::to_string(p.offset);
+        out+=",\"element_size\":";out+=std::to_string(p.element);
+        out+=",\"array_dim\":";out+=std::to_string(p.array);
+        out+=",\"size\":";out+=std::to_string((std::int64_t)p.array*p.element);
+        out+=",\"flags\":\"";appendHex(out,p.flags);
+        out+="\",\"target\":";if(p.target.empty())out+="null";else appendQuote(out,p.target);
+        out+=",\"role\":";appendQuote(out,p.role);
+        out+=",\"bool_mask\":";out+=(p.boolMask?std::to_string(*p.boolMask):"null");
+        out+=",\"rep_index\":";out+=(p.repIndex?std::to_string(*p.repIndex):"null");
+        out+=",\"rep_condition\":";out+=(p.repCondition?std::to_string(*p.repCondition):"null");
+        out+=",\"rep_notify\":";if(p.repNotify.empty())out+="null";else appendQuote(out,p.repNotify);
+        out+=",\"detail\":";out+=p.detail;out.push_back('}');
+    }
     std::string propertyJson(const Property& p)const {
-        return "{\"kind\":\"property\",\"name\":"+quote(p.name)+",\"address\":"+quote(hex(p.address))+",\"type\":"+quote(p.type)+",\"offset\":"+std::to_string(p.offset)+",\"element_size\":"+std::to_string(p.element)+",\"array_dim\":"+std::to_string(p.array)+",\"size\":"+std::to_string((std::int64_t)p.array*p.element)+",\"flags\":"+quote(hex(p.flags))+",\"target\":"+(p.target.empty()?"null":quote(p.target))+",\"role\":"+quote(p.role)+",\"bool_mask\":"+(p.boolMask?std::to_string(*p.boolMask):"null")+",\"rep_index\":"+(p.repIndex?std::to_string(*p.repIndex):"null")+",\"rep_condition\":"+(p.repCondition?std::to_string(*p.repCondition):"null")+",\"rep_notify\":"+(p.repNotify.empty()?"null":quote(p.repNotify))+",\"detail\":"+p.detail+"}";
+        std::string out;out.reserve(320+p.detail.size());appendPropertyJson(out,p);return out;
     }
     void validateNetworkMetadata(){
         // Infer replication indices against independent UClass ClassReps records.
         // Zero-filled padding is not evidence. Conditions/RPC service IDs require
         // stronger semantic evidence than plausible small integers and stay null.
-        std::map<std::uint64_t,std::uint16_t> expected;
-        std::map<std::uint64_t,Property*> properties;
+        std::unordered_map<std::uint64_t,std::uint16_t> expected,records;
+        std::unordered_map<std::uint64_t,Property*> properties;
+        properties.reserve(replicatedPropertyCount+64);
         for(auto& type:types)if(type.kind=="class")for(auto& field:type.fields)if(field.flags&0x20)properties[field.address]=&field;
-        for(const auto& type:types)if(type.kind=="class")for(unsigned offset=0xb0;offset+16<=512;offset+=8){
-            std::uint64_t data=0;std::int32_t n=0,capacity=0;
-            if(!read(type.address,offset,data)||!read(type.address,offset+8,n)||!read(type.address,offset+12,capacity)||
-                n<2||n>8192||capacity<n||capacity>65536||!ptr(data))continue;
-            std::map<std::uint64_t,std::uint16_t> records;bool valid=true;
-            for(int i=0;i<n;++i){std::uint64_t address=0;std::int32_t array=0;
-                if(!mem_.get(data+i*16,address)||!mem_.get(data+i*16+8,array)||!properties.count(address)||
-                    array<0||array>=properties.at(address)->array||i<array){valid=false;break;}
-                records[address]=(std::uint16_t)(i-array);
+        for(const auto& type:types)if(type.kind=="class"){
+            std::uint8_t clsBytes[512]{};
+            const bool haveBulk=mem_.copy(type.address+0xb0,clsBytes+0xb0,512-0xb0);
+            for(unsigned offset=0xb0;offset+16<=512;offset+=8){
+                std::uint64_t data=0;std::int32_t n=0,capacity=0;
+                if(haveBulk){
+                    std::memcpy(&data,clsBytes+offset,8);
+                    std::memcpy(&n,clsBytes+offset+8,4);
+                    std::memcpy(&capacity,clsBytes+offset+12,4);
+                }else if(!read(type.address,offset,data)||!read(type.address,offset+8,n)||!read(type.address,offset+12,capacity)){
+                    continue;
+                }
+                if(n<2||n>8192||capacity<n||capacity>65536||!ptr(data))continue;
+                records.clear();bool valid=true;
+                for(int i=0;i<n;++i){std::uint64_t address=0;std::int32_t array=0;
+                    if(!mem_.get(data+i*16,address)||!mem_.get(data+i*16+8,array)||!properties.count(address)||
+                        array<0||array>=properties.at(address)->array||i<array){valid=false;break;}
+                    records[address]=(std::uint16_t)(i-array);
+                }
+                if(valid)for(const auto& item:records){const auto it=expected.find(item.first);
+                    if(it!=expected.end()&&it->second!=item.second){expected.clear();valid=false;break;}expected.insert(item);}
             }
-            if(valid)for(const auto& item:records){const auto it=expected.find(item.first);
-                if(it!=expected.end()&&it->second!=item.second){expected.clear();valid=false;break;}expected.insert(item);}
         }
         std::vector<std::int64_t> candidates;
         if(expected.size()>=4)for(auto offset=l_.propFlags+8;offset+2<=l_.propOffset;offset+=2){
@@ -1083,26 +1131,37 @@ public:
     }
     void collectClassNetworkTables() {
         classNetworkTables.clear();
-        std::map<std::uint64_t,const Type*> functions;
-        std::map<std::uint64_t,std::pair<const Type*,const Property*>> properties;
-        std::set<std::string> owners;
+        std::unordered_map<std::uint64_t,const Type*> functions;
+        std::unordered_map<std::uint64_t,std::pair<const Type*,const Property*>> properties;
+        std::unordered_set<std::string> owners;
+        std::unordered_map<std::string,const Type*> byPath;
+        functions.reserve(rpcCount+64);
+        properties.reserve(replicatedPropertyCount+64);
+        byPath.reserve(types.size()/3+64);
         std::uint64_t classSize=512;
         for(const auto& t:types){
             if(t.path=="/Script/CoreUObject.Class"&&t.size)classSize=std::min<std::uint64_t>(*t.size,4096);
             if(t.kind=="function"&&t.flags&&(*t.flags&0x40)){functions[t.address]=&t;owners.insert(t.path.substr(0,t.path.rfind('.')));}
-            if(t.kind=="class")for(const auto& p:t.fields)if(p.flags&0x20){properties[p.address]={&t,&p};owners.insert(t.path);}
+            if(t.kind=="class"){byPath[t.path]=&t;for(const auto& p:t.fields)if(p.flags&0x20){properties[p.address]={&t,&p};owners.insert(t.path);}}
         }
-        std::map<std::string,const Type*> byPath;for(const auto& t:types)if(t.kind=="class")byPath[t.path]=&t;
+        std::vector<std::uint8_t> clsBuf((std::size_t)classSize);
         for(const auto& t:types){
             if(t.kind!="class"||!owners.count(t.path))continue;
             checkDeadline();
-            std::set<std::string> lineage;
+            std::unordered_set<std::string> lineage;
             const Type* current=&t;
             while(current&&lineage.size()<64&&lineage.insert(current->path).second){auto it=byPath.find(current->super);current=it==byPath.end()?nullptr:it->second;}
+            const bool haveBulk=classSize>0xb0&&mem_.copy(t.address+0xb0,clsBuf.data()+0xb0,(std::size_t)(classSize-0xb0));
             for(std::uint64_t offset=0xb0;offset+16<=classSize;offset+=8){
                 std::uint64_t data=0;std::int32_t n=0,capacity=0;
-                if(!read(t.address,offset,data)||!read(t.address,offset+8,n)||!read(t.address,offset+12,capacity)||
-                   n<1||n>8192||capacity<n||capacity>65536||!ptr(data))continue;
+                if(haveBulk){
+                    std::memcpy(&data,clsBuf.data()+offset,8);
+                    std::memcpy(&n,clsBuf.data()+offset+8,4);
+                    std::memcpy(&capacity,clsBuf.data()+offset+12,4);
+                }else if(!read(t.address,offset,data)||!read(t.address,offset+8,n)||!read(t.address,offset+12,capacity)){
+                    continue;
+                }
+                if(n<1||n>8192||capacity<n||capacity>65536||!ptr(data))continue;
                 std::string rpcRows,repRows;bool validRpc=true,validRep=true;
                 for(int i=0;i<n&&(validRpc||validRep);++i){
                     if((i&127)==0)checkDeadline();
@@ -1110,7 +1169,7 @@ public:
                         std::uint64_t address=0;mem_.get(data+(std::uint64_t)i*8,address);
                         auto f=functions.find(address);
                         if(f==functions.end()||!lineage.count(f->second->path.substr(0,f->second->path.rfind('.'))))validRpc=false;
-                        else{if(i)rpcRows+=',';rpcRows+="{\"position\":"+std::to_string(i)+",\"path\":"+quote(f->second->path)+"}";}
+                        else{if(i)rpcRows.push_back(',');rpcRows+="{\"position\":";rpcRows+=std::to_string(i);rpcRows+=",\"path\":";appendQuote(rpcRows,f->second->path);rpcRows.push_back('}');}
                     }
                     if(validRep){
                         std::uint64_t address=0;std::int32_t arrayIndex=-1;
@@ -1118,7 +1177,7 @@ public:
                         auto p=properties.find(address);
                         if(p==properties.end()||!lineage.count(p->second.first->path)||arrayIndex<0||arrayIndex>=p->second.second->array||
                            !p->second.second->repIndex||*p->second.second->repIndex+arrayIndex!=i)validRep=false;
-                        else{if(i)repRows+=',';repRows+="{\"rep_index\":"+std::to_string(i)+",\"owner\":"+quote(p->second.first->path)+",\"property\":"+quote(p->second.second->name)+",\"array_index\":"+std::to_string(arrayIndex)+"}";}
+                        else{if(i)repRows.push_back(',');repRows+="{\"rep_index\":";repRows+=std::to_string(i);repRows+=",\"owner\":";appendQuote(repRows,p->second.first->path);repRows+=",\"property\":";appendQuote(repRows,p->second.second->name);repRows+=",\"array_index\":";repRows+=std::to_string(arrayIndex);repRows.push_back('}');}
                     }
                 }
                 if(validRpc||validRep)classNetworkTables.push_back("{\"class\":"+quote(t.path)+",\"kind\":"+quote(validRpc?"class_net_fields":"class_reps")+",\"header_offset\":"+std::to_string(offset)+",\"entries\":["+(validRpc?rpcRows:repRows)+"]}");
@@ -1378,7 +1437,10 @@ public:
             summary.push_back({t.kind,t.name,t.path,t.super,t.address,t.size,t.flags,t.nativeRva});
         }
         const std::function<void()> check=[&](){checkDeadline();};
-        codeEvidence=ebon::collectNetworkCodeEvidence(mem_,config_,module_,moduleSha256,summary,runtimeVtableRecords,check);
+        const std::function<void(std::uint64_t,std::uint64_t)> progress=[&](std::uint64_t done,std::uint64_t total){
+            report("network_code_evidence",done,total);
+        };
+        codeEvidence=ebon::collectNetworkCodeEvidence(mem_,config_,module_,moduleSha256,summary,runtimeVtableRecords,check,nullptr,progress);
         std::map<std::uint64_t,std::uint64_t> existing;
         for(const auto& blk:runtimeNetwork.blocks){
             if(!blk.second.empty())existing[blk.first]=blk.first+blk.second.size();
@@ -1394,27 +1456,34 @@ public:
         }
     }
     std::string networkEvidenceJson()const {
-        const auto bytes=[&](std::uint64_t address,std::size_t count){
+        const auto appendBytes=[&](std::string& dst,std::uint64_t address,std::size_t count){
+            std::uint8_t stackBuf[512]{};
+            if(count<=sizeof(stackBuf)){
+                if(!mem_.copy(address,stackBuf,count)){dst+="null";return;}
+                dst.push_back('"');appendHexBytes(dst,stackBuf,count);dst.push_back('"');
+                return;
+            }
             std::vector<unsigned char> data(count);
-            if(!mem_.copy(address,data.data(),count))return std::string("null");
-            static const char digits[]="0123456789abcdef";std::string encoded;encoded.reserve(count*2);
-            for(auto c:data){encoded+=digits[c>>4];encoded+=digits[c&15];}return quote(encoded);
+            if(!mem_.copy(address,data.data(),count)){dst+="null";return;}
+            dst.push_back('"');appendHexBytes(dst,data.data(),count);dst.push_back('"');
         };
-        std::string out="{\"format\":\"EbonNetworkEvidence-v1\",\"properties\":[";bool first=true;
-        std::set<std::string> owners;
+        std::string out;out.reserve(1024*1024);
+        out+="{\"format\":\"EbonNetworkEvidence-v1\",\"properties\":[";bool first=true;
+        std::unordered_set<std::string> owners;
         for(const auto& t:types)if(t.kind=="class")for(const auto& p:t.fields)if(p.flags&0x20){
-            if(!first)out+=',';first=false;owners.insert(t.path);
-            out+="{\"owner\":"+quote(t.path)+",\"name\":"+quote(p.name)+",\"address\":"+quote(hex(p.address))+",\"bytes\":"+bytes(p.address,112)+"}";
+            if(!first)out.push_back(',');first=false;owners.insert(t.path);
+            out+="{\"owner\":";appendQuote(out,t.path);out+=",\"name\":";appendQuote(out,p.name);
+            out+=",\"address\":\"";appendHex(out,p.address);out+="\",\"bytes\":";appendBytes(out,p.address,112);out.push_back('}');
         }
         out+="],\"functions\":[";first=true;
         for(const auto& t:types)if(t.kind=="function"&&t.flags&&(*t.flags&0x40)){
-            if(!first)out+=',';first=false;owners.insert(t.path.substr(0,t.path.rfind('.')));
-            out+="{\"path\":"+quote(t.path)+",\"bytes\":"+bytes(t.address+176,48)+",\"start_offset\":176}";
+            if(!first)out.push_back(',');first=false;owners.insert(t.path.substr(0,t.path.rfind('.')));
+            out+="{\"path\":";appendQuote(out,t.path);out+=",\"bytes\":";appendBytes(out,t.address+176,48);out+=",\"start_offset\":176}";
         }
         out+="],\"classes\":[";first=true;
         for(const auto& t:types)if(t.kind=="class"&&owners.count(t.path)){
-            if(!first)out+=',';first=false;
-            out+="{\"path\":"+quote(t.path)+",\"address\":"+quote(hex(t.address))+",\"bytes\":"+bytes(t.address,512)+"}";
+            if(!first)out.push_back(',');first=false;
+            out+="{\"path\":";appendQuote(out,t.path);out+=",\"address\":\"";appendHex(out,t.address);out+="\",\"bytes\":";appendBytes(out,t.address,512);out.push_back('}');
         }
         out+="],\"code_evidence_file\":\"network_code_evidence.json\",\"module_code_blocks\":"+std::to_string(codeEvidence.blocks.size())+
             ",\"module_code_bytes\":"+std::to_string(codeEvidence.totalBytes)+
@@ -1423,41 +1492,111 @@ public:
     }
     void write(const std::filesystem::path& out,bool ok)const {
         std::filesystem::create_directories(out);save(out/"dump_state.json","{\"status\":\"writing\",\"success\":false}\n");
-        std::ostringstream os,ts;
-        std::size_t writtenObjects=0;
-        for(const auto& o:objects){
-            if((writtenObjects++&255)==0)checkCancelled();
-            std::uint64_t outer=0;std::uint32_t flags=0;
-            read(o.address,l_.objOuter,outer);const bool flagsRead=read(o.address,l_.objFlags,flags);
-            const auto parent=objectMap_.find(outer),klass=objectMap_.find(o.klass);
-            os<<"{\"index\":"<<o.index<<",\"address\":"<<quote(hex(o.address))<<",\"path\":"<<quote(o.path)
-              <<",\"name\":"<<quote(o.name)<<",\"class\":"<<quote(o.className)
-              <<",\"class_path\":"<<(klass==objectMap_.end()?"null":quote(klass->second.path))
-              <<",\"outer\":"<<(parent==objectMap_.end()?"null":quote(parent->second.path))
-              <<",\"object_flags\":"<<(flagsRead?quote(hex(flags)):"null")
-              <<",\"is_default_subobject\":"<<(flagsRead?((flags&0x00040000u)?"true":"false"):"null")<<"}\n";
+        std::vector<char> ioBuf(1024*1024);
+        std::string line;
+        line.reserve(65536);
+        {
+            const auto objFile=out/"objects.jsonl";
+            std::ofstream os(objFile,std::ios::binary|std::ios::trunc);
+            os.rdbuf()->pubsetbuf(ioBuf.data(),ioBuf.size());
+            if(!os)throw std::runtime_error("cannot write "+objFile.u8string());
+            std::size_t writtenObjects=0;
+            for(const auto& o:objects){
+                if((writtenObjects++&255)==0)checkCancelled();
+                std::uint64_t outer=0;std::uint32_t flags=0;
+                read(o.address,l_.objOuter,outer);const bool flagsRead=read(o.address,l_.objFlags,flags);
+                const auto parent=objectMap_.find(outer),klass=objectMap_.find(o.klass);
+                line.clear();
+                line+="{\"index\":";line+=std::to_string(o.index);
+                line+=",\"address\":\"";appendHex(line,o.address);
+                line+="\",\"path\":";appendQuote(line,o.path);
+                line+=",\"name\":";appendQuote(line,o.name);
+                line+=",\"class\":";appendQuote(line,o.className);
+                line+=",\"class_path\":";if(klass==objectMap_.end())line+="null";else appendQuote(line,klass->second.path);
+                line+=",\"outer\":";if(parent==objectMap_.end())line+="null";else appendQuote(line,parent->second.path);
+                line+=",\"object_flags\":";if(flagsRead){line.push_back('"');appendHex(line,flags);line.push_back('"');}else line+="null";
+                line+=",\"is_default_subobject\":";line+=(flagsRead?((flags&0x00040000u)?"true":"false"):"null");
+                line+="}\n";
+                os.write(line.data(),(std::streamsize)line.size());
+            }
+            if(!os.flush())throw std::runtime_error("cannot write "+objFile.u8string());
         }
-        std::size_t writtenTypes=0;
-        for(const auto& t:types){if((writtenTypes++&255)==0)checkCancelled();ts<<"{\"kind\":"<<quote(t.kind)<<",\"name\":"<<quote(t.name)<<",\"path\":"<<quote(t.path)<<",\"address\":"<<quote(hex(t.address))<<",\"size\":"<<(t.size?std::to_string(*t.size):"null")<<",\"alignment\":"<<(t.alignment?std::to_string(*t.alignment):"null")<<",\"parameter_size\":"<<(t.parameterSize?std::to_string(*t.parameterSize):"null")<<",\"super\":"<<(t.super.empty()?"null":quote(t.super))<<",\"flags\":"<<(t.flags?quote(hex(*t.flags)):"null")<<",\"rpc_id\":"<<(t.rpcId?std::to_string(*t.rpcId):"null")<<",\"rpc_response_id\":"<<(t.rpcResponseId?std::to_string(*t.rpcResponseId):"null")<<",\"native_rva\":"<<(t.nativeRva?quote(hex(*t.nativeRva)):"null")<<",\"complete\":"<<(t.complete?"true":"false")<<",\"fields\":[";for(std::size_t i=0;i<t.fields.size();++i){if((i&255)==0)checkCancelled();if(i)ts<<',';ts<<propertyJson(t.fields[i]);}ts<<"],\"enum_values\":[";for(std::size_t i=0;i<t.enumValues.size();++i){if(i)ts<<',';ts<<"{\"name\":"<<quote(t.enumValues[i].first)<<",\"value\":"<<t.enumValues[i].second<<'}';}ts<<"]}\n";}
-        save(out/"objects.jsonl",os.str());save(out/"types.jsonl",ts.str());
-        std::ostringstream evidence;
-        evidence<<"{\"format\":\"EbonReflectionEvidence-v1\",\"module_sha256\":"<<quote(moduleSha256)
-                <<",\"size_offset\":"<<l_.structSize<<",\"alignment_offset\":"<<l_.structAlignment
-                <<",\"alignment_width\":"<<l_.structAlignmentWidth<<",\"types\":[";
-        bool firstEvidence=true;
-        std::size_t evidenceTypes=0;
-        for(const auto& type:types){if((evidenceTypes++&255)==0)checkCancelled();if(!type.headerEvidence.empty()){
-            if(!firstEvidence)evidence<<',';firstEvidence=false;
-            evidence<<"{\"path\":"<<quote(type.path)<<",\"address\":"<<quote(hex(type.address))
-                    <<",\"bytes\":"<<quote(type.headerEvidence)<<"}";
-        }}
-        evidence<<"],\"properties\":[";bool firstProperty=true;
-        for(std::size_t typeIndex=0;typeIndex<types.size();++typeIndex){const auto& type=types[typeIndex];if((typeIndex&255)==0)checkCancelled();for(const auto& field:type.fields)if(!field.headerEvidence.empty()){
-            if(!firstProperty)evidence<<',';firstProperty=false;
-            evidence<<"{\"owner\":"<<quote(type.path)<<",\"name\":"<<quote(field.name)
-                    <<",\"address\":"<<quote(hex(field.address))<<",\"bytes\":"<<quote(field.headerEvidence)<<"}";
-        }}
-        save(out/"reflection_evidence.json",evidence.str()+"]}\n");
+        {
+            const auto typeFile=out/"types.jsonl";
+            std::ofstream ts(typeFile,std::ios::binary|std::ios::trunc);
+            ts.rdbuf()->pubsetbuf(ioBuf.data(),ioBuf.size());
+            if(!ts)throw std::runtime_error("cannot write "+typeFile.u8string());
+            std::size_t writtenTypes=0;
+            for(const auto& t:types){
+                if((writtenTypes++&255)==0)checkCancelled();
+                line.clear();
+                line+="{\"kind\":";appendQuote(line,t.kind);
+                line+=",\"name\":";appendQuote(line,t.name);
+                line+=",\"path\":";appendQuote(line,t.path);
+                line+=",\"address\":\"";appendHex(line,t.address);
+                line+="\",\"size\":";line+=(t.size?std::to_string(*t.size):"null");
+                line+=",\"alignment\":";line+=(t.alignment?std::to_string(*t.alignment):"null");
+                line+=",\"parameter_size\":";line+=(t.parameterSize?std::to_string(*t.parameterSize):"null");
+                line+=",\"super\":";if(t.super.empty())line+="null";else appendQuote(line,t.super);
+                line+=",\"flags\":";if(t.flags){line.push_back('"');appendHex(line,*t.flags);line.push_back('"');}else line+="null";
+                line+=",\"rpc_id\":";line+=(t.rpcId?std::to_string(*t.rpcId):"null");
+                line+=",\"rpc_response_id\":";line+=(t.rpcResponseId?std::to_string(*t.rpcResponseId):"null");
+                line+=",\"native_rva\":";if(t.nativeRva){line.push_back('"');appendHex(line,*t.nativeRva);line.push_back('"');}else line+="null";
+                line+=",\"complete\":";line+=(t.complete?"true":"false");
+                line+=",\"fields\":[";
+                for(std::size_t i=0;i<t.fields.size();++i){if((i&255)==0)checkCancelled();if(i)line.push_back(',');appendPropertyJson(line,t.fields[i]);}
+                line+="],\"enum_values\":[";
+                for(std::size_t i=0;i<t.enumValues.size();++i){if(i)line.push_back(',');line+="{\"name\":";appendQuote(line,t.enumValues[i].first);line+=",\"value\":";line+=std::to_string(t.enumValues[i].second);line.push_back('}');}
+                line+="]}\n";
+                ts.write(line.data(),(std::streamsize)line.size());
+            }
+            if(!ts.flush())throw std::runtime_error("cannot write "+typeFile.u8string());
+        }
+        {
+            const auto evFile=out/"reflection_evidence.json";
+            std::ofstream es(evFile,std::ios::binary|std::ios::trunc);
+            es.rdbuf()->pubsetbuf(ioBuf.data(),ioBuf.size());
+            if(!es)throw std::runtime_error("cannot write "+evFile.u8string());
+            line.clear();
+            line+="{\"format\":\"EbonReflectionEvidence-v1\",\"module_sha256\":";appendQuote(line,moduleSha256);
+            line+=",\"size_offset\":";line+=std::to_string(l_.structSize);
+            line+=",\"alignment_offset\":";line+=std::to_string(l_.structAlignment);
+            line+=",\"alignment_width\":";line+=std::to_string(l_.structAlignmentWidth);
+            line+=",\"types\":[";
+            es.write(line.data(),(std::streamsize)line.size());
+            bool firstEvidence=true;
+            std::size_t evidenceTypes=0;
+            for(const auto& type:types){
+                if((evidenceTypes++&255)==0)checkCancelled();
+                if(type.headerEvidence.empty())continue;
+                line.clear();
+                if(!firstEvidence)line.push_back(',');firstEvidence=false;
+                line+="{\"path\":";appendQuote(line,type.path);
+                line+=",\"address\":\"";appendHex(line,type.address);
+                line+="\",\"bytes\":";appendQuote(line,type.headerEvidence);
+                line.push_back('}');
+                es.write(line.data(),(std::streamsize)line.size());
+            }
+            es.write("],\"properties\":[",16);
+            bool firstProperty=true;
+            for(std::size_t typeIndex=0;typeIndex<types.size();++typeIndex){
+                const auto& type=types[typeIndex];
+                if((typeIndex&255)==0)checkCancelled();
+                for(const auto& field:type.fields){
+                    if(field.headerEvidence.empty())continue;
+                    line.clear();
+                    if(!firstProperty)line.push_back(',');firstProperty=false;
+                    line+="{\"owner\":";appendQuote(line,type.path);
+                    line+=",\"name\":";appendQuote(line,field.name);
+                    line+=",\"address\":\"";appendHex(line,field.address);
+                    line+="\",\"bytes\":";appendQuote(line,field.headerEvidence);
+                    line.push_back('}');
+                    es.write(line.data(),(std::streamsize)line.size());
+                }
+            }
+            es.write("]}\n",3);
+            if(!es.flush())throw std::runtime_error("cannot write "+evFile.u8string());
+        }
         writeNetwork(out);
         writeState(out,ok);
     }

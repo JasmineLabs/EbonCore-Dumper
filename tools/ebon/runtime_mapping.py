@@ -7,15 +7,30 @@ from .sdk_codegen import CodegenError
 from .network_fields import network_fields
 
 
-def checked_runtime_mapping(source: Path, owners: list[dict], expected_sha: str, active: list[dict], *, raw_mapping=None):
+def checked_runtime_mapping(source: Path, owners: list[dict], expected_sha: str, active: list[dict], *,
+                            raw_mapping=None, objects=None, metadata_raw=None):
     path=source/'runtime_mapping.json'
     if raw_mapping is not None:
         raw=raw_mapping
     elif not path.is_file():
         if active and (source/'network_memory.json').is_file() and (source/'network_memory.bin').stat().st_size:
-            from .runtime_network import RuntimeReplay
-            raw=RuntimeReplay(source).scan()
-            path.write_text(json.dumps(raw,indent=2)+'\n',encoding='utf-8')
+            meta=metadata_raw
+            if meta is None and (source/'network_metadata.json').is_file():
+                meta=json.loads((source/'network_metadata.json').read_text(encoding='utf-8'))
+            has_native_records=bool(meta and (
+                meta.get('runtime_cache_records') or meta.get('rep_layouts') or
+                (meta.get('runtime_scan') or {}).get('graph_retained') is False
+            ))
+            if has_native_records:
+                raw=dict(format='EbonRuntimeMapping-v1',capture=str(source.resolve()),
+                         module_sha256=expected_sha,
+                         class_net_caches=meta.get('runtime_cache_records',[]),
+                         rep_layouts=meta.get('rep_layouts',[]),
+                         packet_verified=False)
+            else:
+                from .runtime_network import RuntimeReplay
+                raw=RuntimeReplay(source,owners=owners,objects=objects).scan()
+            path.write_text(json.dumps(raw,separators=(',',':'))+'\n',encoding='utf-8')
         else:return dict(caches=[],layouts=[],field_indices=[],handles=[],parents=[],packet_verified=False)
     else:raw=json.loads(path.read_text(encoding='utf-8'))
     if raw.get('format')!='EbonRuntimeMapping-v1' or raw.get('module_sha256')!=expected_sha:
@@ -26,10 +41,14 @@ def checked_runtime_mapping(source: Path, owners: list[dict], expected_sha: str,
     memory=CapturedMemory(source)
     if not any(int(o['address'],0) in {b[0] for b in memory.blocks} for o in active):
         raise CodegenError('Runtime mapping memory is not rooted in the captured network objects')
-    types={t['path']:t for t in owners};_,fields=network_fields(owners);indices={}
-    with (source/'objects.jsonl').open(encoding='utf-8') as stream:
-        for line in stream:
-            obj=json.loads(line);indices[obj['index']]=obj
+    types={t['path']:t for t in owners};_,fields=network_fields(owners)
+    if objects is not None:
+        indices={obj['index']:obj for obj in objects}
+    else:
+        indices={}
+        with (source/'objects.jsonl').open(encoding='utf-8') as stream:
+            for line in stream:
+                obj=json.loads(line);indices[obj['index']]=obj
     def block(encoded,address=None,size=None):
         try:data=bytes.fromhex(encoded)
         except (TypeError,ValueError) as e:raise CodegenError('Runtime mapping is missing raw record bytes') from e

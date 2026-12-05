@@ -1,4 +1,4 @@
-"""Bundled Oodle decoding in a child process, plus explicit local DLL support."""
+"""Bundled in-process / child-process Oodle decoding, plus explicit local DLL support."""
 from __future__ import annotations
 
 import ctypes
@@ -10,8 +10,13 @@ from pathlib import Path
 from .containers import ContainerError
 
 
+_BUNDLED_DLL_CACHE: dict[tuple[str, int, int], BundledOodleDllDecoder] = {}
+
+
 class OpenSourceOodleDecoder:
     """Run the bundled GPL decoder in a bounded child process."""
+    thread_safe = True
+
     def __init__(self, path: Path | None = None):
         self.path = (path or Path(__file__).resolve().parents[2] / 'build' / 'EbonOodleDecode.exe').resolve()
         if not self.path.is_file():
@@ -33,12 +38,60 @@ class OpenSourceOodleDecoder:
         return result.stdout
 
 
+class BundledOodleDllDecoder:
+    """In-process Oodle decoder backed by bundled EbonOodleDecode.dll."""
+    thread_safe = True
+
+    def __init__(self, path: Path | None = None):
+        if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
+            raise ContainerError("bundled Oodle DLL requires Windows x64 Python")
+        self.path = (path or Path(__file__).resolve().parents[2] / 'build' / 'EbonOodleDecode.dll').resolve()
+        if not self.path.is_file():
+            raise ContainerError('Oodle decoder DLL is missing; run build_native.bat or supply --oodle-dll')
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        try:
+            self.library = ctypes.CDLL(str(self.path), winmode=0x1100)
+            self.function = self.library.ebon_oodle_decompress
+        except (OSError, AttributeError) as error:
+            raise ContainerError('cannot load bundled ebon_oodle_decompress export') from error
+        self.function.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        self.function.restype = ctypes.c_int64
+        self.provenance = {'kind': 'bundled_ooz_dll', 'path': str(self.path), 'sha256': digest}
+
+    def __call__(self, method: str, data: bytes, expected: int) -> bytes:
+        if method.casefold() != 'oodle' or not 0 <= expected <= 512*1024*1024 or len(data) > 512*1024*1024:
+            raise ContainerError('unsupported method or oversized Oodle block')
+        if expected == 0:
+            if data:
+                raise ContainerError('Oodle decoder rejected the stream or its decoded size')
+            return b''
+        if not data:
+            raise ContainerError('Oodle decoder rejected the stream or its decoded size')
+        output = ctypes.create_string_buffer(expected)
+        written = self.function(data, len(data), output, expected)
+        if written != expected:
+            raise ContainerError('Oodle decoder rejected the stream or its decoded size')
+        return output.raw
+
+
 def bundled_decoder():
-    path = Path(__file__).resolve().parents[2] / 'build' / 'EbonOodleDecode.exe'
-    return OpenSourceOodleDecoder(path) if path.is_file() else None
+    build_dir = Path(os.environ.get('EBON_TEST_BUILD_DIR') or (Path(__file__).resolve().parents[2] / 'build'))
+    dll_path = (build_dir / 'EbonOodleDecode.dll').resolve()
+    if dll_path.is_file() and os.name == 'nt' and ctypes.sizeof(ctypes.c_void_p) == 8:
+        st = dll_path.stat()
+        cache_key = (str(dll_path), st.st_size, st.st_mtime_ns)
+        cached = _BUNDLED_DLL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        decoder = BundledOodleDllDecoder(dll_path)
+        _BUNDLED_DLL_CACHE[cache_key] = decoder
+        return decoder
+    exe_path = (build_dir / 'EbonOodleDecode.exe').resolve()
+    return OpenSourceOodleDecoder(exe_path) if exe_path.is_file() else None
 
 
 class OodleDecoder:
+    thread_safe = True
     def __init__(self, path: Path, expected_sha256: str | None = None):
         if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
             raise ContainerError("Oodle DLL adapter requires Windows x64 Python")

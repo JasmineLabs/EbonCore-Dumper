@@ -5,13 +5,15 @@ guessed and a raw IoStore chunk is never published as a reconstructed package.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import time
 
@@ -31,10 +33,16 @@ RESOURCE_EXTENSIONS = {
 CONTAINER_EXTENSIONS = {".pak", ".utoc", ".ucas", ".sig"}
 
 
+def _posix_suffix(lower_path: str) -> str:
+    tail = lower_path.rsplit("/", 1)[-1]
+    dot = tail.rfind(".")
+    return tail[dot:] if dot > 0 else ""
+
+
 def file_categories(path: str) -> list[str]:
-    lower = path.casefold()
-    parts = set(lower.replace("\\", "/").split("/"))
-    ext = PurePosixPath(lower).suffix
+    lower = path.casefold().replace("\\", "/")
+    parts = set(lower.split("/"))
+    ext = _posix_suffix(lower)
     selected = set()
     if ext == ".umap" or parts & {"maps", "map", "levels", "world", "worlds", "__externalactors__", "__externalobjects__"}:
         selected.add("maps")
@@ -63,7 +71,7 @@ def payload_format(path: str, data: bytes) -> str:
         return "lua_bytecode"  # Preserved, not decompiled or executed.
     if data.startswith(b"\x1bLJ"):
         return "luajit_bytecode"
-    ext = PurePosixPath(path.casefold()).suffix
+    ext = _posix_suffix(path.casefold())
     if ext in {".luac", ".luajit"}:
         return "opaque_script_bytes"
     if ext in {".lua", ".as", ".js"}:
@@ -105,6 +113,7 @@ class ResourceBundle:
             from .oodle import bundled_decoder
             self.decompressor = bundled_decoder()
         self.patterns, self.all_files = patterns or [], all_files
+        self._lower_patterns = [p.casefold() for p in self.patterns]
         self.captures = [path.resolve() for path in captures or []]
         self.limits = limits or BundleLimits()
         self.limits.validate()
@@ -136,7 +145,6 @@ class ResourceBundle:
         if self.counts["metadata_bytes"] + size > self.limits.max_manifest_mb * 1024 * 1024:
             raise ContainerError("resource manifest byte budget exceeded")
         stream.write(data)
-        stream.flush()
         self.counts["metadata_bytes"] += size
 
     def issue(self, reason: str, **context) -> None:
@@ -148,9 +156,9 @@ class ResourceBundle:
 
     def selected(self, path: str) -> bool:
         lower = path.casefold()
-        if self.patterns:
-            return any(fnmatch.fnmatchcase(lower, p.casefold()) for p in self.patterns)
-        return self.all_files or PurePosixPath(lower).suffix in RESOURCE_EXTENSIONS or bool(
+        if self._lower_patterns:
+            return any(fnmatch.fnmatchcase(lower, p) for p in self._lower_patterns)
+        return self.all_files or _posix_suffix(lower) in RESOURCE_EXTENSIONS or bool(
             set(lower.split("/")) & {"config", "lua", "scripts", "script", "runtimedata", "hotfix"})
 
     @staticmethod
@@ -246,46 +254,100 @@ class ResourceBundle:
         kind = path.suffix.casefold()[1:]
         source_root = f"sources/{self.source_id(kind, source)}"
         before = path.stat()
+        reader = None
         try:
             reader = (PakFile if kind == "pak" else UtocFile)(path, key=self.key, decompressor=self.decompressor)
+            reader.__enter__()
             self.counts["containers"] += 1
             self.line(self.containers, {**reader.info, "source": source, "source_id": source_root})
-            if kind == "pak":
-                for entry in reader.entries():
-                    self.checkpoint()
-                    if entry.deleted:
-                        self.line(self.manifest, {"source": source, "path": entry.path, "status": "deleted", "source_kind": kind})
-                        continue
-                    def read(entry=entry):
-                        data = reader.read_entry(entry, self.limits.max_file_mb * 1024 * 1024)
-                        after = path.stat()
-                        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                            raise ContainerError("Pak changed during extraction")
-                        return data
-                    self.emit({"source": source, "source_kind": kind, "path": entry.path,
-                               "compression": entry.compression, "encrypted": entry.encrypted},
-                              entry.uncompressed_size, read, f"{source_root}/files/{entry.path}")
-            else:
-                names: dict[int, list[str]] = {}
-                try:
-                    for item in reader.directories():
-                        names.setdefault(item["chunk_index"], []).append(item["path"])
-                except ContainerError as error:
-                    self.issue(str(error), source=source, stage="directory_index")
-                self.issue("raw_chunks_only_package_reconstruction_not_implemented", source=source)
-                for chunk in reader.chunks():
-                    self.checkpoint()
-                    aliases = names.get(chunk["index"], [])
-                    name = aliases[0] if aliases else "chunks/" + chunk["chunk_id"] + ".bin"
-                    self.emit({"source": source, "source_kind": kind, "path": name,
-                               "aliases": aliases or [name], **chunk}, chunk["length"],
-                              lambda index=chunk["index"]: reader.read_chunk(index, self.limits.max_file_mb * 1024 * 1024),
-                              f"{source_root}/chunks/{chunk['index']}_{chunk['chunk_id']}.bin",
-                              force=not self.patterns, raw_chunk=True)
+            max_file_bytes = self.limits.max_file_mb * 1024 * 1024
+            max_total_bytes = self.limits.max_total_mb * 1024 * 1024
+            decoder_thread_safe = self.decompressor is None or bool(getattr(self.decompressor, "thread_safe", False))
+            can_parallel = decoder_thread_safe and (type(self).emit is ResourceBundle.emit)
+            pending: deque = deque()
+            inflight_bytes = 0
+
+            def drain_one(executor_item) -> None:
+                nonlocal inflight_bytes
+                rec, sz, fut, dest, force, raw_chunk = executor_item
+                inflight_bytes -= sz
+                self.emit(rec, sz, fut.result, dest, force=force, raw_chunk=raw_chunk)
+
+            def drain_all(pool) -> None:
+                while pending:
+                    drain_one(pending.popleft())
+
+            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+                if kind == "pak":
+                    for entry in reader.entries():
+                        self.checkpoint()
+                        if entry.deleted:
+                            drain_all(pool)
+                            self.line(self.manifest, {"source": source, "path": entry.path, "status": "deleted", "source_kind": kind})
+                            continue
+
+                        def read(entry=entry):
+                            data = reader.read_entry(entry, max_file_bytes)
+                            after = path.stat()
+                            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                                raise ContainerError("Pak changed during extraction")
+                            return data
+
+                        record = {"source": source, "source_kind": kind, "path": entry.path,
+                                  "compression": entry.compression, "encrypted": entry.encrypted}
+                        dest = f"{source_root}/files/{entry.path}"
+                        if can_parallel and self.selected(entry.path) and 0 <= entry.uncompressed_size <= max_file_bytes and (
+                            self.counts["attempted"] + len(pending) < self.limits.max_files
+                        ) and (self.counts["payload_bytes"] + inflight_bytes + entry.uncompressed_size <= max_total_bytes):
+                            while len(pending) >= 32:
+                                drain_one(pending.popleft())
+                            inflight_bytes += entry.uncompressed_size
+                            pending.append((record, entry.uncompressed_size, pool.submit(read), dest, False, False))
+                        else:
+                            drain_all(pool)
+                            self.emit(record, entry.uncompressed_size, read, dest)
+                    drain_all(pool)
+                else:
+                    names: dict[int, list[str]] = {}
+                    try:
+                        for item in reader.directories():
+                            names.setdefault(item["chunk_index"], []).append(item["path"])
+                    except ContainerError as error:
+                        self.issue(str(error), source=source, stage="directory_index")
+                    self.issue("raw_chunks_only_package_reconstruction_not_implemented", source=source)
+                    force_chunks = not self._lower_patterns
+                    for chunk in reader.chunks():
+                        self.checkpoint()
+                        aliases = names.get(chunk["index"], [])
+                        name = aliases[0] if aliases else "chunks/" + chunk["chunk_id"] + ".bin"
+                        record = {"source": source, "source_kind": kind, "path": name,
+                                  "aliases": aliases or [name], **chunk}
+                        dest = f"{source_root}/chunks/{chunk['index']}_{chunk['chunk_id']}.bin"
+                        size = chunk["length"]
+                        read = lambda index=chunk["index"]: reader.read_chunk(index, max_file_bytes)
+                        is_sel = force_chunks or any(self.selected(alias) for alias in record["aliases"])
+                        if can_parallel and is_sel and 0 <= size <= max_file_bytes and (
+                            self.counts["attempted"] + len(pending) < self.limits.max_files
+                        ) and (self.counts["payload_bytes"] + inflight_bytes + size <= max_total_bytes):
+                            while len(pending) >= 32:
+                                drain_one(pending.popleft())
+                            inflight_bytes += size
+                            pending.append((record, size, pool.submit(read), dest, force_chunks, True))
+                        else:
+                            drain_all(pool)
+                            self.emit(record, size, read, dest, force=force_chunks, raw_chunk=True)
+                    drain_all(pool)
         except (ContainerError, OSError) as error:
             self.issue(str(error), source=source, stage="container")
+        finally:
+            if reader is not None:
+                reader.__exit__(None, None, None)
 
     def state(self, status: str, error=None) -> dict:
+        for stream in (getattr(self, "manifest", None), getattr(self, "issues", None),
+                       getattr(self, "containers", None), *getattr(self, "indexes", {}).values()):
+            if stream is not None and not stream.closed:
+                stream.flush()
         result = {"format": "EbonResourceBundle-v1", "status": status,
                   "success": self.counts["extracted"] > 0 and error is None,
                   "client": str(self.client), **self.counts, "error": error,

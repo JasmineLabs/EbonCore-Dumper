@@ -41,12 +41,36 @@ inline std::wstring wide(const std::string& value) {
     if(!n) throw std::runtime_error("invalid UTF-8 string");
     std::wstring result(n,L'\0'); MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),(int)value.size(),result.data(),n); return result;
 }
-inline std::string hex(std::uint64_t n) { std::ostringstream s;s<<"0x"<<std::hex<<n;return s.str(); }
-inline std::string quote(const std::string& value) {
-    std::ostringstream s;s<<'"';
-    for(unsigned char c:value) { if(c=='"'||c=='\\')s<<'\\'<<(char)c;else if(c<0x20)s<<"\\u"<<std::hex<<std::setw(4)<<std::setfill('0')<<(int)c<<std::dec;else s<<(char)c; }
-    s<<'"';return s.str();
+inline void appendHex(std::string& out,std::uint64_t n) {
+    static constexpr char digits[]="0123456789abcdef";
+    out.append("0x",2);
+    if(!n){out.push_back('0');return;}
+    char buf[16];int len=0;
+    while(n){buf[len++]=digits[n&0xf];n>>=4;}
+    while(len--)out.push_back(buf[len]);
 }
+inline std::string hex(std::uint64_t n) { std::string s;s.reserve(18);appendHex(s,n);return s; }
+inline void appendHexBytes(std::string& out,const std::uint8_t* data,std::size_t size) {
+    static constexpr char digits[]="0123456789abcdef";
+    const auto base=out.size();out.resize(base+size*2);
+    for(std::size_t i=0;i<size;++i){const auto b=data[i];out[base+i*2]=digits[b>>4];out[base+i*2+1]=digits[b&0xf];}
+}
+inline std::string hexBytes(const std::uint8_t* data,std::size_t size) { std::string out;appendHexBytes(out,data,size);return out; }
+inline std::string hexBytes(const std::vector<std::uint8_t>& data) { return hexBytes(data.data(),data.size()); }
+inline void appendQuote(std::string& out,const std::string& value) {
+    static constexpr char digits[]="0123456789abcdef";
+    bool simple=true;
+    for(unsigned char c:value){if(c<0x20||c=='"'||c=='\\'){simple=false;break;}}
+    if(simple){out.push_back('"');out.append(value);out.push_back('"');return;}
+    out.push_back('"');
+    for(unsigned char c:value){
+        if(c=='"'||c=='\\'){out.push_back('\\');out.push_back((char)c);}
+        else if(c<0x20){out.append("\\u00",4);out.push_back(digits[(c>>4)&0xf]);out.push_back(digits[c&0xf]);}
+        else out.push_back((char)c);
+    }
+    out.push_back('"');
+}
+inline std::string quote(const std::string& value) { std::string out;out.reserve(value.size()+2);appendQuote(out,value);return out; }
 inline std::string trim(std::string s) { auto a=s.find_first_not_of(" \t\r\n");if(a==s.npos)return {};auto b=s.find_last_not_of(" \t\r\n");return s.substr(a,b-a+1); }
 inline bool keyPressedEdge(SHORT state,bool& wasDown) {
     const bool down=(state&0x8000)!=0;
@@ -123,12 +147,17 @@ class SnapshotReader final:public MemoryReader {
     const MemoryReader& source_;
     static constexpr std::uint64_t pageSize=4096;
     static constexpr std::size_t maxPages=65536; // Bound cached metadata to 256 MiB.
+    static constexpr std::size_t l1Slots=64;
+    struct L1Entry { std::uint64_t page=0;const std::array<std::uint8_t,pageSize>* bytes=nullptr; };
+    struct L1ExecEntry { std::uint64_t page=0;bool valid=false,executable=false; };
     mutable std::unordered_map<std::uint64_t,std::array<std::uint8_t,pageSize>> pages_;
     mutable std::unordered_map<std::uint64_t,bool> executable_;
+    mutable std::array<L1Entry,l1Slots> l1_{};
+    mutable std::array<L1ExecEntry,l1Slots> l1Exec_{};
 public:
     explicit SnapshotReader(const MemoryReader& source):source_(source){}
-    void reset(){pages_.clear();executable_.clear();}
-    void refresh()const override {pages_.clear();executable_.clear();}
+    void reset(){pages_.clear();executable_.clear();l1_.fill({});l1Exec_.fill({});}
+    void refresh()const override {pages_.clear();executable_.clear();l1_.fill({});l1Exec_.fill({});source_.refresh();}
     bool copy(std::uint64_t address,void* output,std::size_t size)const override {
         if(!output||!size||address<0x10000||address+size<address)return false;
         if(size>pageSize)return source_.copy(address,output,size);
@@ -136,12 +165,18 @@ public:
         while(size){
             const auto page=address&~(pageSize-1),offset=address-page;
             const auto count=std::min<std::size_t>(size,(std::size_t)(pageSize-offset));
-            auto it=pages_.find(page);
-            if(it==pages_.end()&&pages_.size()<maxPages){
-                std::array<std::uint8_t,pageSize> bytes{};
-                if(source_.copy(page,bytes.data(),bytes.size()))it=pages_.emplace(page,std::move(bytes)).first;
+            auto& l1=l1_[(page>>12)&(l1Slots-1)];
+            const std::array<std::uint8_t,pageSize>* hit=nullptr;
+            if(l1.page==page&&l1.bytes){hit=l1.bytes;}
+            else{
+                auto it=pages_.find(page);
+                if(it==pages_.end()&&pages_.size()<maxPages){
+                    std::array<std::uint8_t,pageSize> bytes{};
+                    if(source_.copy(page,bytes.data(),bytes.size()))it=pages_.emplace(page,std::move(bytes)).first;
+                }
+                if(it!=pages_.end()){hit=&it->second;l1={page,hit};}
             }
-            if(it!=pages_.end())std::memcpy(target,it->second.data()+offset,count);
+            if(hit)std::memcpy(target,hit->data()+offset,count);
             else if(!source_.copy(address,target,count))return false;
             address+=count;target+=count;size-=count;
         }
@@ -154,10 +189,13 @@ public:
     bool executable(std::uint64_t address)const override {
         if(address<0x10000)return false;
         const auto page=address&~(pageSize-1);
+        auto& l1=l1Exec_[(page>>12)&(l1Slots-1)];
+        if(l1.valid&&l1.page==page)return l1.executable;
         const auto it=executable_.find(page);
-        if(it!=executable_.end())return it->second;
+        if(it!=executable_.end()){l1={page,true,it->second};return it->second;}
         const bool result=source_.executable(address);
         if(executable_.size()<maxPages)executable_[page]=result;
+        l1={page,true,result};
         return result;
     }
 };
@@ -166,37 +204,54 @@ public:
 class LivePageReader final:public MemoryReader {
     const MemoryReader& source_;
     static constexpr std::uint64_t pageSize=4096;
-    static constexpr std::size_t maxSlots=32;
+    static constexpr unsigned slotBits=8;
+    static constexpr std::size_t slotCount=std::size_t(1)<<slotBits; // 1 MiB lazy cache
     struct Slot { std::uint64_t page=0; std::array<std::uint8_t,pageSize> bytes{}; };
     mutable std::vector<Slot> slots_;
-    mutable std::size_t nextEvict_=0;
+    static std::size_t slotIndex(std::uint64_t page) {
+        const auto h=page>>12;
+        return static_cast<std::size_t>((h^(h>>slotBits))&(slotCount-1));
+    }
 public:
-    explicit LivePageReader(const MemoryReader& source):source_(source) {slots_.reserve(maxSlots);}
-    void reset()const {slots_.clear();nextEvict_=0;}
+    explicit LivePageReader(const MemoryReader& source):source_(source) {}
+    void reset()const {for(auto& slot:slots_)slot.page=0;}
+    void refresh()const override {reset();source_.refresh();}
+    void invalidatePage(std::uint64_t address)const {
+        if(slots_.empty()||address<0x10000)return;
+        const auto page=address&~(pageSize-1);
+        auto& slot=slots_[slotIndex(page)];
+        if(slot.page==page)slot.page=0;
+    }
+    void invalidateRange(std::uint64_t address,std::size_t size)const {
+        if(slots_.empty()||!size||address<0x10000||address+size<address)return;
+        const auto end=address+size;
+        for(auto p=address&~(pageSize-1);p<end;p+=pageSize){
+            auto& slot=slots_[slotIndex(p)];
+            if(slot.page==p)slot.page=0;
+            if(p+pageSize<p)break;
+        }
+    }
     bool copy(std::uint64_t address,void* output,std::size_t size)const override {
         if(!output||!size||address<0x10000||address+size<address)return false;
         if(size>pageSize)return source_.copyUncached(address,output,size);
+        if(slots_.empty())slots_.resize(slotCount);
         auto* target=static_cast<std::uint8_t*>(output);
         while(size){
             const auto page=address&~(pageSize-1),offset=address-page;
             const auto count=std::min<std::size_t>(size,(std::size_t)(pageSize-offset));
-            const Slot* hit=nullptr;
-            for(const auto& slot:slots_)if(slot.page==page){hit=&slot;break;}
-            if(!hit){
-                std::array<std::uint8_t,pageSize> bytes{};
-                if(source_.copyUncached(page,bytes.data(),bytes.size())){
-                    if(slots_.size()<maxSlots){
-                        slots_.push_back({page,std::move(bytes)});
-                        hit=&slots_.back();
-                    }else{
-                        slots_[nextEvict_]={page,std::move(bytes)};
-                        hit=&slots_[nextEvict_];
-                        nextEvict_=(nextEvict_+1)%maxSlots;
-                    }
+            auto& slot=slots_[slotIndex(page)];
+            if(slot.page!=page){
+                slot.page=0;
+                if(source_.copyUncached(page,slot.bytes.data(),slot.bytes.size())){
+                    slot.page=page;
+                }else if(!source_.copyUncached(address,target,count)){
+                    return false;
+                }else{
+                    address+=count;target+=count;size-=count;
+                    continue;
                 }
             }
-            if(hit)std::memcpy(target,hit->bytes.data()+offset,count);
-            else if(!source_.copyUncached(address,target,count))return false;
+            std::memcpy(target,slot.bytes.data()+offset,count);
             address+=count;target+=count;size-=count;
         }
         return true;
@@ -224,6 +279,21 @@ public:
     explicit PagedLiveReader(const MemoryReader& source):source_(source),slots_(slotCount){}
     void reset()const {for(auto& slot:slots_)slot.page=0;}
     void refresh()const override {reset();source_.refresh();}
+    void invalidatePage(std::uint64_t address)const {
+        if(address<0x10000)return;
+        const auto page=address&~(pageSize-1);
+        auto& slot=slots_[slotIndex(page)];
+        if(slot.page==page)slot.page=0;
+    }
+    void invalidateRange(std::uint64_t address,std::size_t size)const {
+        if(!size||address<0x10000||address+size<address)return;
+        const auto end=address+size;
+        for(auto p=address&~(pageSize-1);p<end;p+=pageSize){
+            auto& slot=slots_[slotIndex(p)];
+            if(slot.page==p)slot.page=0;
+            if(p+pageSize<p)break;
+        }
+    }
     bool copy(std::uint64_t address,void* output,std::size_t size)const override {
         if(!output||!size||address<0x10000||address+size<address)return false;
         if(size>pageSize)return source_.copyUncached(address,output,size);
@@ -275,20 +345,61 @@ public:
     }
 };
 class InProcessReader final:public MemoryReader {
+    static constexpr std::size_t spanSlots=32;
+    struct Span { std::uint64_t base=0,end=0;bool readable=false,executable=false; };
+    mutable std::array<Span,spanSlots> spans_{};
+    mutable ULONGLONG lastPurgeTick_=0;
+    mutable std::uint32_t probeCount_=0;
+    const Span* querySpan(std::uint64_t a)const {
+        const auto tick=GetTickCount64();
+        if(!lastPurgeTick_)lastPurgeTick_=tick;
+        else if((++probeCount_&1023u)==0&&tick-lastPurgeTick_>250){
+            spans_.fill({});
+            lastPurgeTick_=tick;
+        }
+        for(std::size_t i=0;i<spanSlots;++i){
+            const auto& s=spans_[i];
+            if(s.end>s.base&&a>=s.base&&a<s.end){
+                if(i!=0){auto hit=s;std::memmove(&spans_[1],&spans_[0],i*sizeof(Span));spans_[0]=hit;}
+                return &spans_[0];
+            }
+        }
+        MEMORY_BASIC_INFORMATION v{};
+        if(!VirtualQuery((void*)a,&v,sizeof(v)))return nullptr;
+        const auto base=(std::uint64_t)v.BaseAddress;
+        const auto end=base+v.RegionSize;
+        if(end<=base||a<base||a>=end)return nullptr;
+        const bool readable=(v.State==MEM_COMMIT&&readableProtection(v.Protect));
+        const auto p=v.Protect&0xff;
+        const bool exec=readable&&(p==PAGE_EXECUTE_READ||p==PAGE_EXECUTE_READWRITE||p==PAGE_EXECUTE_WRITECOPY);
+        std::memmove(&spans_[1],&spans_[0],(spanSlots-1)*sizeof(Span));
+        spans_[0]={base,end,readable,exec};
+        return &spans_[0];
+    }
 public:
     InProcessReader()=default;
+    void refresh()const override {spans_.fill({});lastPurgeTick_=GetTickCount64();}
     bool copy(std::uint64_t a,void* out,std::size_t size)const override {
         if(!out||!size||a<0x10000||a+size<a)return false;
         std::uint64_t at=a,end=a+size;
-        while(at<end){MEMORY_BASIC_INFORMATION v{};if(!VirtualQuery((void*)at,&v,sizeof(v))||v.State!=MEM_COMMIT||!readableProtection(v.Protect))return false;auto next=(std::uint64_t)v.BaseAddress+v.RegionSize;if(next<=at)return false;at=std::min(next,end);}
+        while(at<end){
+            const auto* s=querySpan(at);
+            if(!s||!s->readable)return false;
+            at=std::min(s->end,end);
+        }
         __try {
             std::memcpy(out,(const void*)a,size);
             return true;
         } __except(EXCEPTION_EXECUTE_HANDLER) {
+            refresh();
             return false;
         }
     }
-    bool executable(std::uint64_t a)const override {MEMORY_BASIC_INFORMATION v{};if(!VirtualQuery((void*)a,&v,sizeof(v))||v.State!=MEM_COMMIT||!readableProtection(v.Protect))return false;auto p=v.Protect&0xff;return p==PAGE_EXECUTE_READ||p==PAGE_EXECUTE_READWRITE||p==PAGE_EXECUTE_WRITECOPY;}
+    bool executable(std::uint64_t a)const override {
+        if(a<0x10000)return false;
+        const auto* s=querySpan(a);
+        return s&&s->executable;
+    }
     std::vector<Region> regions(const Module& m)const override {
         std::vector<Region> result;std::uint64_t at=m.base,end=m.base+m.size;
         while(at<end){MEMORY_BASIC_INFORMATION v{};if(!VirtualQuery((void*)at,&v,sizeof(v)))break;auto next=(std::uint64_t)v.BaseAddress+v.RegionSize;if(next<=at)break;

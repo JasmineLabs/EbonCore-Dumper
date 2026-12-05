@@ -59,18 +59,17 @@ def _optional_integer(value: Any, label: str, low: int, high: int) -> int | None
     return _integer(value, label, low, high)
 
 
+_CPP_STRING_TABLE = str.maketrans({
+    '"': r'\"',
+    '\\': r'\\',
+    '\x7f': r'\177',
+    **{chr(c): f"\\{c:03o}" for c in range(0x20)},
+})
+
+
 def _cpp_string(value: Any) -> str:
     text = str(value if value is not None else "")
-    escaped = []
-    for char in text:
-        codepoint = ord(char)
-        if char in {'"', "\\"}:
-            escaped.append("\\" + char)
-        elif codepoint < 0x20 or codepoint == 0x7F:
-            escaped.extend(f"\\{byte:03o}" for byte in char.encode("utf-8"))
-        else:
-            escaped.append(char)
-    return '"' + "".join(escaped) + '"'
+    return '"' + text.translate(_CPP_STRING_TABLE) + '"'
 
 
 def _symbol(prefix: str, identity: str) -> str:

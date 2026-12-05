@@ -20,6 +20,23 @@ static int decode(const unsigned char* src,size_t src_len,unsigned char* dst,siz
     __except(EXCEPTION_EXECUTE_HANDLER){return -1;}
 }
 
+#ifdef EBON_OODLE_DLL
+extern "C" __declspec(dllexport) long long __cdecl ebon_oodle_decompress(
+    const unsigned char* src,size_t src_len,unsigned char* dst,size_t dst_len) {
+    if(src_len>max_bytes||dst_len>max_bytes)return -1;
+    if(dst_len==0)return src_len==0?0:-1;
+    if(!src||!dst||!src_len)return -1;
+    thread_local std::vector<unsigned char> tl_src,tl_dst;
+    tl_src.resize(src_len+guard_bytes);
+    std::memcpy(tl_src.data(),src,src_len);
+    std::memset(tl_src.data()+src_len,0,guard_bytes);
+    tl_dst.resize(dst_len+guard_bytes);
+    const int written=decode(tl_src.data(),src_len,tl_dst.data(),dst_len);
+    if(written<0||static_cast<size_t>(written)!=dst_len)return -1;
+    std::memcpy(dst,tl_dst.data(),dst_len);
+    return static_cast<long long>(written);
+}
+#else
 int main(int argc,char** argv) {
     try {
         if(argc==2&&!std::strcmp(argv[1],"--help")) {
@@ -47,3 +64,4 @@ int main(int argc,char** argv) {
         std::cout.flush();return std::cout.good()?0:1;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
+#endif

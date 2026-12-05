@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
 $OutputPath = Join-Path $ProjectRoot $OutputDirectory
 $Targets = @('EbonDumper.dll', 'EbonLogConsole.exe', 'EbonDebugInject.exe',
-             'EbonAesFinder.exe', 'EbonAesScan.exe', 'EbonAesSelfTest.exe', 'EbonOodleDecode.exe')
+             'EbonAesFinder.exe', 'EbonAesScan.exe', 'EbonAesSelfTest.exe',
+             'EbonOodleDecode.exe', 'EbonOodleDecode.dll')
 $Sources = @(Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'native') -Recurse -File |
     Where-Object {
         # SDK fixture executables are not inputs to any of the capture targets.

@@ -17,22 +17,32 @@ def _struct_matches_element_size(reflected_size: int | None, alignment: int | No
     return False
 
 
-def replay_alignments(source, state, owners):
+def load_reflection_evidence(source):
+    path = Path(source) / 'reflection_evidence.json'
+    if not path.is_file():
+        return None, None
+    return path, json.loads(path.read_text(encoding='utf-8'))
+
+
+def replay_alignments(source, state, owners, *, evidence=None):
     source=Path(source)
     path=source/'reflection_evidence.json'
     expected=(state.get('build') or {}).get('sha256')
-    if path.is_file():
-        evidence=json.loads(path.read_text(encoding='utf-8'))
-        if evidence.get('format')!='EbonReflectionEvidence-v1' or evidence.get('module_sha256')!=expected:
-            raise CodegenError('Reflection evidence build/format mismatch')
-        size_offset=evidence.get('size_offset')
-        offset=evidence.get('alignment_offset')
-        width=evidence.get('alignment_width')
-        rows=evidence.get('types',[])
-    else:
-        return {}
+    if evidence is None:
+        if path.is_file():
+            evidence=json.loads(path.read_text(encoding='utf-8'))
+        else:
+            return {}
+    if evidence.get('format')!='EbonReflectionEvidence-v1' or evidence.get('module_sha256')!=expected:
+        raise CodegenError('Reflection evidence build/format mismatch')
+    size_offset=evidence.get('size_offset')
+    offset=evidence.get('alignment_offset')
+    width=evidence.get('alignment_width')
+    rows=evidence.get('types',[])
     if any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=4096 for v in (size_offset,offset)) or width not in (2,4):
         raise CodegenError('Invalid reflection evidence offsets/width')
+    resolved_source=str(path.resolve())
+    min_len=max(size_offset+4,offset+width)
     types={o['path']:o for o in owners}
     result={}
     for row in rows:
@@ -41,7 +51,7 @@ def replay_alignments(source, state, owners):
         if row.get('address')!=owner.get('address'):raise CodegenError('Reflection header object identity mismatch')
         try:raw=bytes.fromhex(row['bytes'])
         except (ValueError,TypeError,KeyError) as error:raise CodegenError('Invalid reflection header bytes') from error
-        if len(raw)<max(size_offset+4,offset+width):raise CodegenError('Truncated reflection header')
+        if len(raw)<min_len:raise CodegenError('Truncated reflection header')
         size=int.from_bytes(raw[size_offset:size_offset+4],'little',signed=True)
         alignment=int.from_bytes(raw[offset:offset+width],'little')
         if size!=owner['size']:raise CodegenError('Reflection header size differs from parsed type: '+owner['path'])
@@ -49,7 +59,7 @@ def replay_alignments(source, state, owners):
         if owner.get('alignment') not in (None,alignment):raise CodegenError('Reflection header alignment differs from parsed type: '+owner['path'])
         previous=result.get(owner['path'])
         if previous and previous['alignment']!=alignment:raise CodegenError('Conflicting alignment evidence')
-        result[owner['path']]={'alignment':alignment,'source':str(path.resolve()),
+        result[owner['path']]={'alignment':alignment,'source':resolved_source,
                               'header_sha256':hashlib.sha256(raw).hexdigest(),
                               'offset':offset,'width':width,'status':'header_bytes_replayed'}
         owner['alignment']=alignment
@@ -57,16 +67,22 @@ def replay_alignments(source, state, owners):
     return result
 
 
-def replay_property_targets(source,state,owners):
+def replay_property_targets(source,state,owners,*,evidence=None):
     path=Path(source)/'reflection_evidence.json'
-    if not path.is_file():return []
-    evidence=json.loads(path.read_text(encoding='utf-8'))
+    if evidence is None:
+        if not path.is_file():return []
+        evidence=json.loads(path.read_text(encoding='utf-8'))
     if evidence.get('module_sha256')!=(state.get('build') or {}).get('sha256'):
         raise CodegenError('Property evidence build mismatch')
     layout=state.get('field_layout',{})
-    offsets={k:layout.get(k,default) for k,default in [('offset',76),('element_size',60),('array_dim',56),('flags',64)]}
-    if any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=4096 for v in offsets.values()):
+    off_offset=layout.get('offset',76)
+    off_elem=layout.get('element_size',60)
+    off_dim=layout.get('array_dim',56)
+    off_flags=layout.get('flags',64)
+    if any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<=4096 for v in (off_offset,off_elem,off_dim,off_flags)):
         raise CodegenError('Invalid property evidence layout')
+    max_header_end=max(off_offset+4,off_elem+4,off_dim+4,off_flags+8)
+    resolved_source=str(path.resolve())
     types_by_path = {owner['path']: owner for owner in owners}
     addresses = {owner['address']: owner for owner in owners if owner.get('address')}
     fields = {}
@@ -77,6 +93,9 @@ def replay_property_targets(source,state,owners):
             if identity in fields:
                 ambiguous_fields.add(identity)
             fields[identity] = field
+    target_kinds = {'ObjectProperty','ClassProperty','SoftClassProperty','SoftObjectProperty','WeakObjectProperty',
+                    'LazyObjectProperty','InterfaceProperty','StructProperty','EnumProperty','ByteProperty'}
+    slot_base=off_offset+0x2c
     changes=[]
     for row in evidence.get('properties',[]):
         identity = (row.get('owner'), row.get('name'), row.get('address'))
@@ -95,16 +114,18 @@ def replay_property_targets(source,state,owners):
             continue
         try:raw=bytes.fromhex(row['bytes'])
         except (KeyError,TypeError,ValueError) as error:raise CodegenError('Invalid property bytes') from error
-        def integer(offset,width):
-            if len(raw)<offset+width:raise CodegenError('Truncated property evidence')
-            return int.from_bytes(raw[offset:offset+width],'little')
-        for key in ('offset','element_size','array_dim','flags'):
-            if integer(offsets[key],8 if key=='flags' else 4)!=field[key]:raise CodegenError('Property header differs from parsed field: '+row['name'])
+        raw_len=len(raw)
+        if raw_len<max_header_end:raise CodegenError('Truncated property evidence')
+        if (int.from_bytes(raw[off_offset:off_offset+4],'little')!=field['offset'] or
+            int.from_bytes(raw[off_elem:off_elem+4],'little')!=field['element_size'] or
+            int.from_bytes(raw[off_dim:off_dim+4],'little')!=field['array_dim'] or
+            int.from_bytes(raw[off_flags:off_flags+8],'little')!=field['flags']):
+            raise CodegenError('Property header differs from parsed field: '+row['name'])
         kind=field['type']
-        if kind not in {'ObjectProperty','ClassProperty','SoftClassProperty','SoftObjectProperty','WeakObjectProperty',
-                         'LazyObjectProperty','InterfaceProperty','StructProperty','EnumProperty','ByteProperty'}:continue
-        slot=offsets['offset']+0x2c+(8 if kind in {'ClassProperty','SoftClassProperty','EnumProperty'} else 0)
-        target=addresses.get(hex(integer(slot,8)))
+        if kind not in target_kinds:continue
+        slot=slot_base+(8 if kind in {'ClassProperty','SoftClassProperty','EnumProperty'} else 0)
+        if raw_len<slot+8:raise CodegenError('Truncated property evidence')
+        target=addresses.get(hex(int.from_bytes(raw[slot:slot+8],'little')))
         expected='struct' if kind=='StructProperty' else 'enum' if kind in {'EnumProperty','ByteProperty'} else 'class'
         if target is None or target['kind']!=expected:continue
         if expected=='struct' and not _struct_matches_element_size(target.get('size'), target.get('alignment'), field['element_size']):continue
@@ -113,5 +134,5 @@ def replay_property_targets(source,state,owners):
         if not isinstance(field.get('detail'),dict):field['detail']={}
         field['detail'].update(target=new,target_offset=slot)
         if old!=new:changes.append({'owner':row['owner'],'field':row['name'],'before':old,'target':new,
-                                  'source':str(path.resolve()),'offset':slot,'status':'own_target_slot_replayed'})
+                                  'source':resolved_source,'offset':slot,'status':'own_target_slot_replayed'})
     return changes

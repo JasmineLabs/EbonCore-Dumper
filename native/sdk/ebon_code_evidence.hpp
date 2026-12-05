@@ -7,6 +7,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ebon {
@@ -86,48 +88,49 @@ inline bool isRuntimeVtableTarget(const std::string& path, const std::string& na
 
 namespace code_evidence_detail {
 
-inline std::string hexBytes(const std::uint8_t* data, std::size_t size) {
-    static const char digits[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(size * 2);
-    for (std::size_t i = 0; i < size; ++i) {
-        out += digits[data[i] >> 4];
-        out += digits[data[i] & 15];
+class Sha256Context {
+    BCRYPT_ALG_HANDLE alg_ = nullptr;
+    DWORD objBytes_ = 0;
+    PUCHAR obj_ = nullptr;
+public:
+    Sha256Context() {
+        if (BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
+            alg_ = nullptr;
+            return;
+        }
+        DWORD got = 0;
+        if (BCryptGetProperty(alg_, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objBytes_, sizeof(objBytes_), &got, 0) < 0 || !objBytes_) {
+            BCryptCloseAlgorithmProvider(alg_, 0);
+            alg_ = nullptr;
+            return;
+        }
+        obj_ = (PUCHAR)HeapAlloc(GetProcessHeap(), 0, objBytes_);
+        if (!obj_) {
+            BCryptCloseAlgorithmProvider(alg_, 0);
+            alg_ = nullptr;
+        }
     }
-    return out;
-}
+    ~Sha256Context() {
+        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
+        if (obj_) HeapFree(GetProcessHeap(), 0, obj_);
+    }
+    Sha256Context(const Sha256Context&) = delete;
+    Sha256Context& operator=(const Sha256Context&) = delete;
+    std::string digestHex(const std::uint8_t* data, std::size_t size) const {
+        if (!alg_ || !obj_) return {};
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        if (BCryptCreateHash(alg_, &hash, obj_, objBytes_, nullptr, 0, 0) < 0) return {};
+        UCHAR digest[32]{};
+        const bool ok = (!size || BCryptHashData(hash, (PUCHAR)data, (ULONG)size, 0) >= 0) &&
+                        BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
+        BCryptDestroyHash(hash);
+        return ok ? hexBytes(digest, sizeof(digest)) : std::string{};
+    }
+};
 
 inline std::string sha256Bytes(const std::uint8_t* data, std::size_t size) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    PUCHAR obj = nullptr;
-    auto cleanup = [&]() {
-        if (hash) BCryptDestroyHash(hash);
-        if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-        if (obj) HeapFree(GetProcessHeap(), 0, obj);
-    };
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        cleanup();
-        return {};
-    }
-    DWORD objBytes = 0, got = 0;
-    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objBytes, sizeof(objBytes), &got, 0) < 0) {
-        cleanup();
-        return {};
-    }
-    obj = (PUCHAR)HeapAlloc(GetProcessHeap(), 0, objBytes);
-    if (!obj || BCryptCreateHash(alg, &hash, obj, objBytes, nullptr, 0, 0) < 0 ||
-        (size && BCryptHashData(hash, (PUCHAR)data, (ULONG)size, 0) < 0)) {
-        cleanup();
-        return {};
-    }
-    UCHAR digest[32]{};
-    if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) {
-        cleanup();
-        return {};
-    }
-    cleanup();
-    return hexBytes(digest, sizeof(digest));
+    Sha256Context ctx;
+    return ctx.digestHex(data, size);
 }
 
 inline bool containsAny(const std::string& text, std::initializer_list<const char*> needles) {
@@ -187,7 +190,9 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     const std::string& moduleSha256,
     const std::vector<CodeEvidenceTypeSummary>& types,
     const std::vector<CodeEvidenceVtable>& vtables,
-    const std::function<void()>& checkDeadline) {
+    const std::function<void()>& checkDeadline,
+    const NetworkVersionObservation* precomputedNetworkVersion = nullptr,
+    const std::function<void(std::uint64_t, std::uint64_t)>& onProgress = {}) {
     CodeEvidenceReport report;
     report.vtables = vtables;
     if (!module.base || !module.size) return report;
@@ -201,20 +206,52 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     std::map<std::uint64_t, Span> covered;
     std::size_t bytesUsed = 0;
 
+    const auto isFullyCovered = [&](std::uint64_t address, std::size_t size, bool requireExecutable) -> bool {
+        auto it = covered.upper_bound(address);
+        if (it == covered.begin()) return false;
+        --it;
+        return it->first <= address && it->second.end >= address + size &&
+               it->second.executable == requireExecutable;
+    };
+
     const auto addSlice = [&](std::uint64_t address, std::size_t maxBytes, bool requireExecutable,
                               std::vector<std::uint8_t>* out = nullptr) -> bool {
         if (address < module.base || address >= moduleEnd || !maxBytes) return false;
         const std::size_t clamped = static_cast<std::size_t>(std::min<std::uint64_t>(maxBytes, moduleEnd - address));
+        if (!out && isFullyCovered(address, clamped, requireExecutable)) return true;
+
         std::vector<std::uint8_t> local;
         local.reserve(clamped);
         for (std::size_t off = 0; off < clamped;) {
             checkDeadline();
-            const std::size_t chunk = std::min<std::size_t>(64, clamped - off);
-            if (requireExecutable && !memory.executable(address + off)) break;
-            std::uint8_t buf[64]{};
-            if (!memory.copy(address + off, buf, chunk)) break;
-            local.insert(local.end(), buf, buf + chunk);
-            off += chunk;
+            const std::uint64_t cur = address + off;
+            if (requireExecutable && !memory.executable(cur)) break;
+            const std::size_t pageRem = static_cast<std::size_t>(4096 - (cur & 4095ull));
+            const std::size_t step = std::min(clamped - off, pageRem);
+            const std::size_t prev = local.size();
+            local.resize(prev + step);
+            if (memory.copy(cur, local.data() + prev, step)) {
+                off += step;
+                continue;
+            }
+            local.resize(prev);
+            bool stopped = false;
+            for (std::size_t sub = 0; sub < step;) {
+                const std::size_t chunk = std::min<std::size_t>(64, step - sub);
+                if (requireExecutable && !memory.executable(cur + sub)) {
+                    stopped = true;
+                    break;
+                }
+                std::uint8_t buf[64]{};
+                if (!memory.copy(cur + sub, buf, chunk)) {
+                    stopped = true;
+                    break;
+                }
+                local.insert(local.end(), buf, buf + chunk);
+                sub += chunk;
+            }
+            if (stopped) break;
+            off += step;
         }
         if (local.empty()) return false;
         const std::uint64_t end = address + local.size();
@@ -257,7 +294,8 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
         return true;
     };
 
-    std::set<std::uint64_t> tracedFunctions;
+    std::unordered_set<std::uint64_t> tracedFunctions;
+    tracedFunctions.reserve(4096);
     const auto addCodeWithCallees = [&](std::uint64_t address, std::size_t fnBytes, std::size_t calleeBytes) {
         if (report.budgetExhausted || !tracedFunctions.insert(address).second) return;
         std::vector<std::uint8_t> code;
@@ -279,9 +317,19 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
         }
     };
 
+    const std::uint64_t totalWork = vtables.size() + types.size() * 2 + 1;
+    std::uint64_t doneWork = 0;
+    const auto bumpProgress = [&](std::uint64_t delta) {
+        doneWork += delta;
+        if (onProgress && (doneWork == delta || doneWork >= totalWork || (doneWork & 511u) == 0)) {
+            onProgress(doneWork, totalWork);
+        }
+    };
+
     // 1. Vtables & ActorChannel / PlayerState (+0x490) / NetDriver / GameSDK virtual functions.
     for (const auto& vt : vtables) {
         checkDeadline();
+        bumpProgress(1);
         if (vt.vtableAddress >= module.base && vt.vtableAddress < moduleEnd && !vt.entries.empty()) {
             addSlice(vt.vtableAddress, vt.entries.size() * 8, false);
         }
@@ -313,33 +361,59 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     }
 
     // 2. UScriptStruct::ICppStructOps serializers (FastArray / GameplayAbilitySpec / RPC wrappers).
+    struct OpsHeader { std::uint64_t vtable = 0; std::int32_t size = -1; std::int32_t align = 0; };
+    struct CachedOpsVtable { bool valid = false; std::vector<std::uint64_t> slots; };
+    std::unordered_map<std::uint64_t, CachedOpsVtable> opsVtables;
+    opsVtables.reserve(4096);
+    static constexpr std::array<std::uint64_t, 10> kOpsOffsets = {184ull, 176ull, 168ull, 192ull, 160ull, 200ull, 208ull, 216ull, 224ull, 232ull};
     for (const auto& t : types) {
         if (report.budgetExhausted) break;
         checkDeadline();
+        bumpProgress(1);
         if (t.kind != "struct" || !t.size || *t.size < 0) continue;
-        for (std::uint64_t off : {184ull, 176ull, 168ull, 192ull, 160ull, 200ull, 208ull, 216ull, 224ull, 232ull}) {
+        std::uint64_t ptrWindow[10]{};
+        const bool bulkWindow = memory.copy(t.address + 160ull, ptrWindow, sizeof(ptrWindow));
+        for (std::uint64_t off : kOpsOffsets) {
             std::uint64_t ops = 0;
-            if (!memory.get(t.address + off, ops) || ops < 0x10000 || (ops & 7) || memory.executable(ops)) continue;
-            std::uint64_t vtable = 0;
-            std::int32_t opsSize = -1, opsAlign = 0;
-            if (!memory.get(ops, vtable) || vtable < module.base || vtable + 24 * 8 > moduleEnd || memory.executable(vtable)) continue;
-            if (!memory.get(ops + 8, opsSize) || !memory.get(ops + 12, opsAlign)) continue;
-            const bool sizeMatches = (opsSize == *t.size) || (*t.size == 0 && opsSize == 1);
-            if (!sizeMatches || opsAlign < 1 || opsAlign > 128 || (opsAlign & (opsAlign - 1)) != 0) continue;
-            std::vector<std::uint64_t> slots(24, 0);
-            unsigned execCount = 0;
-            for (std::size_t i = 0; i < slots.size(); ++i) {
-                if (!memory.get(vtable + i * 8, slots[i])) {
-                    slots[i] = 0;
-                    continue;
+            if (bulkWindow) {
+                ops = ptrWindow[(off - 160ull) / 8ull];
+            } else if (!memory.get(t.address + off, ops)) {
+                continue;
+            }
+            if (ops < 0x10000 || (ops & 7) || memory.executable(ops)) continue;
+            OpsHeader hdr{};
+            if (!memory.get(ops, hdr)) {
+                if (!memory.get(ops, hdr.vtable) || !memory.get(ops + 8, hdr.size) || !memory.get(ops + 12, hdr.align)) continue;
+            }
+            const std::uint64_t vtable = hdr.vtable;
+            if (vtable < module.base || vtable + 24 * 8 > moduleEnd || memory.executable(vtable)) continue;
+            const bool sizeMatches = (hdr.size == *t.size) || (*t.size == 0 && hdr.size == 1);
+            if (!sizeMatches || hdr.align < 1 || hdr.align > 128 || (hdr.align & (hdr.align - 1)) != 0) continue;
+
+            auto [itVt, insertedVt] = opsVtables.emplace(vtable, CachedOpsVtable{});
+            if (insertedVt) {
+                std::vector<std::uint64_t> slots(24, 0);
+                const bool bulkSlots = memory.copy(vtable, slots.data(), slots.size() * sizeof(std::uint64_t));
+                unsigned execCount = 0;
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    if (!bulkSlots && !memory.get(vtable + i * 8, slots[i])) {
+                        slots[i] = 0;
+                        continue;
+                    }
+                    if (slots[i] >= module.base && slots[i] < moduleEnd && memory.executable(slots[i])) {
+                        ++execCount;
+                    } else if (slots[i] < module.base || slots[i] >= moduleEnd) {
+                        slots[i] = 0;
+                    }
                 }
-                if (slots[i] >= module.base && slots[i] < moduleEnd && memory.executable(slots[i])) {
-                    ++execCount;
-                } else if (slots[i] < module.base || slots[i] >= moduleEnd) {
-                    slots[i] = 0;
+                if (execCount >= 2) {
+                    itVt->second.valid = true;
+                    itVt->second.slots = std::move(slots);
+                    addSlice(vtable, 24 * 8, false);
                 }
             }
-            if (execCount < 2) continue;
+            if (!itVt->second.valid) continue;
+            const auto& slots = itVt->second.slots;
             std::uint32_t structFlags = 0;
             if (off >= 8) memory.get(t.address + off - 8, structFlags);
             CodeEvidenceStructOps record;
@@ -347,14 +421,13 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
             record.structAddress = t.address;
             record.opsAddress = ops;
             record.vtableAddress = vtable;
-            record.opsSize = opsSize;
-            record.opsAlign = opsAlign;
+            record.opsSize = hdr.size;
+            record.opsAlign = hdr.align;
             record.structFlags = structFlags;
             record.structOpsOffset = off;
             record.vtableSlots = slots;
             report.structOps.push_back(std::move(record));
 
-            addSlice(vtable, 24 * 8, false);
             const bool priority = code_evidence_detail::isPriorityStruct(t.path);
             const std::size_t fnBytes = priority ? 2048 : 512;
             const std::size_t calleeBytes = priority ? 512 : 0;
@@ -373,6 +446,7 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     for (const auto& t : types) {
         if (report.budgetExhausted) break;
         checkDeadline();
+        bumpProgress(1);
         if (t.kind != "function" || !t.nativeRva || *t.nativeRva >= module.size) continue;
         const auto cat = code_evidence_detail::classifyFunction(t);
         if (cat.empty()) continue;
@@ -382,7 +456,10 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     }
 
     // 4. GetLocalNetworkVersion & Hello version announcement code context.
-    auto nv = observeNetworkVersion(memory, config, module, moduleSha256);
+    auto nv = (precomputedNetworkVersion &&
+               (precomputedNetworkVersion->sha256.empty() || precomputedNetworkVersion->sha256 == moduleSha256))
+                  ? *precomputedNetworkVersion
+                  : observeNetworkVersion(memory, config, module, moduleSha256);
     if (nv.getterRva > 0 && nv.getterRva < module.size && memory.executable(module.base + nv.getterRva)) {
         addCodeWithCallees(module.base + nv.getterRva, 1024, 512);
     }
@@ -395,6 +472,7 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
     }
     report.networkVersion = std::move(nv);
 
+    report.blocks.reserve(covered.size());
     for (const auto& [start, span] : covered) {
         checkDeadline();
         const std::size_t size = static_cast<std::size_t>(span.end - start);
@@ -404,6 +482,7 @@ inline CodeEvidenceReport collectNetworkCodeEvidence(
         report.totalBytes += bytes.size();
         report.blocks.push_back({start, span.executable, std::move(bytes)});
     }
+    if (onProgress) onProgress(totalWork, totalWork);
     return report;
 }
 
@@ -411,87 +490,126 @@ inline std::string networkCodeEvidenceJson(
     const CodeEvidenceReport& report,
     const Module& module,
     const std::string& moduleSha256) {
-    std::ostringstream out;
-    out << "{\"format\":\"EbonNetworkCodeEvidence-v1\",\"module_sha256\":" << quote(moduleSha256)
-        << ",\"module_base\":" << quote(hex(module.base))
-        << ",\"module_size\":" << module.size
-        << ",\"code_bytes\":" << report.totalBytes
-        << ",\"budget_exhausted\":" << (report.budgetExhausted ? "true" : "false")
-        << ",\"vtables\":[";
+    const std::uint64_t moduleEnd = module.base + module.size;
+    std::string out;
+    out.reserve(report.totalBytes * 2 + report.structOps.size() * 512 + report.vtables.size() * 1024 + 4096);
+    out += "{\"format\":\"EbonNetworkCodeEvidence-v1\",\"module_sha256\":";
+    appendQuote(out, moduleSha256);
+    out += ",\"module_base\":\"";
+    appendHex(out, module.base);
+    out += "\",\"module_size\":";
+    out += std::to_string(module.size);
+    out += ",\"code_bytes\":";
+    out += std::to_string(report.totalBytes);
+    out += ",\"budget_exhausted\":";
+    out += (report.budgetExhausted ? "true" : "false");
+    out += ",\"vtables\":[";
     for (std::size_t i = 0; i < report.vtables.size(); ++i) {
         const auto& vt = report.vtables[i];
-        if (i) out << ',';
-        out << "{\"object\":" << quote(vt.objectPath)
-            << ",\"vtable_address\":" << quote(hex(vt.vtableAddress))
-            << ",\"entries\":[";
+        if (i) out.push_back(',');
+        out += "{\"object\":";
+        appendQuote(out, vt.objectPath);
+        out += ",\"vtable_address\":\"";
+        appendHex(out, vt.vtableAddress);
+        out += "\",\"entries\":[";
         for (std::size_t j = 0; j < vt.entries.size(); ++j) {
-            if (j) out << ',';
-            out << (vt.entries[j] && vt.entries[j] >= module.base && vt.entries[j] < module.base + module.size
-                        ? quote(hex(vt.entries[j] - module.base))
-                        : "null");
+            if (j) out.push_back(',');
+            const auto entry = vt.entries[j];
+            if (entry && entry >= module.base && entry < moduleEnd) {
+                out.push_back('"');
+                appendHex(out, entry - module.base);
+                out.push_back('"');
+            } else {
+                out += "null";
+            }
         }
-        out << "]}";
+        out += "]}";
     }
-    out << "],\"struct_ops\":[";
+    out += "],\"struct_ops\":[";
+    const auto appendSlotRva = [&](const std::vector<std::uint64_t>& slots, std::size_t idx) {
+        if (idx >= slots.size() || !slots[idx] || slots[idx] < module.base || slots[idx] >= moduleEnd) {
+            out += "null";
+            return;
+        }
+        out.push_back('"');
+        appendHex(out, slots[idx] - module.base);
+        out.push_back('"');
+    };
     for (std::size_t i = 0; i < report.structOps.size(); ++i) {
         const auto& ops = report.structOps[i];
-        if (i) out << ',';
-        auto slotRva = [&](std::size_t idx) -> std::string {
-            if (idx >= ops.vtableSlots.size() || !ops.vtableSlots[idx] ||
-                ops.vtableSlots[idx] < module.base || ops.vtableSlots[idx] >= module.base + module.size) {
-                return "null";
-            }
-            return quote(hex(ops.vtableSlots[idx] - module.base));
-        };
-        out << "{\"path\":" << quote(ops.path)
-            << ",\"struct_address\":" << quote(hex(ops.structAddress))
-            << ",\"ops_address\":" << quote(hex(ops.opsAddress))
-            << ",\"vtable_address\":" << quote(hex(ops.vtableAddress))
-            << ",\"ops_offset\":" << ops.structOpsOffset
-            << ",\"ops_size\":" << ops.opsSize
-            << ",\"ops_align\":" << ops.opsAlign
-            << ",\"struct_flags\":" << quote(hex(ops.structFlags))
-            << ",\"capabilities_rva\":" << slotRva(1)
-            << ",\"serialize_rva\":" << slotRva(6)
-            << ",\"net_serialize_rva\":" << slotRva(10)
-            << ",\"net_delta_serialize_rva\":" << slotRva(11)
-            << ",\"slots\":[";
+        if (i) out.push_back(',');
+        out += "{\"path\":";
+        appendQuote(out, ops.path);
+        out += ",\"struct_address\":\"";
+        appendHex(out, ops.structAddress);
+        out += "\",\"ops_address\":\"";
+        appendHex(out, ops.opsAddress);
+        out += "\",\"vtable_address\":\"";
+        appendHex(out, ops.vtableAddress);
+        out += "\",\"ops_offset\":";
+        out += std::to_string(ops.structOpsOffset);
+        out += ",\"ops_size\":";
+        out += std::to_string(ops.opsSize);
+        out += ",\"ops_align\":";
+        out += std::to_string(ops.opsAlign);
+        out += ",\"struct_flags\":\"";
+        appendHex(out, ops.structFlags);
+        out += "\",\"capabilities_rva\":";
+        appendSlotRva(ops.vtableSlots, 1);
+        out += ",\"serialize_rva\":";
+        appendSlotRva(ops.vtableSlots, 6);
+        out += ",\"net_serialize_rva\":";
+        appendSlotRva(ops.vtableSlots, 10);
+        out += ",\"net_delta_serialize_rva\":";
+        appendSlotRva(ops.vtableSlots, 11);
+        out += ",\"slots\":[";
         for (std::size_t j = 0; j < ops.vtableSlots.size(); ++j) {
-            if (j) out << ',';
-            out << slotRva(j);
+            if (j) out.push_back(',');
+            appendSlotRva(ops.vtableSlots, j);
         }
-        out << "]}";
+        out += "]}";
     }
-    out << "],\"functions\":[";
+    out += "],\"functions\":[";
     for (std::size_t i = 0; i < report.functions.size(); ++i) {
         const auto& fn = report.functions[i];
-        if (i) out << ',';
-        out << "{\"path\":" << quote(fn.path)
-            << ",\"category\":" << quote(fn.category)
-            << ",\"rva\":" << quote(hex(fn.rva)) << "}";
+        if (i) out.push_back(',');
+        out += "{\"path\":";
+        appendQuote(out, fn.path);
+        out += ",\"category\":";
+        appendQuote(out, fn.category);
+        out += ",\"rva\":\"";
+        appendHex(out, fn.rva);
+        out += "\"}";
     }
-    out << "],\"network_version\":";
+    out += "],\"network_version\":";
     if (report.networkVersion) {
         std::string nv = report.networkVersion->json();
         while (!nv.empty() && (nv.back() == '\n' || nv.back() == '\r')) nv.pop_back();
-        out << nv;
+        out += nv;
     } else {
-        out << "null";
+        out += "null";
     }
-    out << ",\"code_blocks\":[";
+    out += ",\"code_blocks\":[";
+    code_evidence_detail::Sha256Context hasher;
     for (std::size_t i = 0; i < report.blocks.size(); ++i) {
         const auto& blk = report.blocks[i];
-        if (i) out << ',';
-        out << "{\"address\":" << quote(hex(blk.address))
-            << ",\"rva\":" << quote(hex(blk.address - module.base))
-            << ",\"size\":" << blk.bytes.size()
-            << ",\"executable\":" << (blk.executable ? "true" : "false")
-            << ",\"sha256\":" << quote(code_evidence_detail::sha256Bytes(blk.bytes.data(), blk.bytes.size()))
-            << ",\"bytes\":" << quote(code_evidence_detail::hexBytes(blk.bytes.data(), blk.bytes.size()))
-            << "}";
+        if (i) out.push_back(',');
+        out += "{\"address\":\"";
+        appendHex(out, blk.address);
+        out += "\",\"rva\":\"";
+        appendHex(out, blk.address - module.base);
+        out += "\",\"size\":";
+        out += std::to_string(blk.bytes.size());
+        out += ",\"executable\":";
+        out += (blk.executable ? "true" : "false");
+        out += ",\"sha256\":";
+        appendQuote(out, hasher.digestHex(blk.bytes.data(), blk.bytes.size()));
+        out += ",\"bytes\":\"";
+        appendHexBytes(out, blk.bytes.data(), blk.bytes.size());
+        out += "\"}";
     }
-    out << "]}\n";
-    return out.str();
+    out += "]}\n";
+    return out;
 }
 
 } // namespace ebon

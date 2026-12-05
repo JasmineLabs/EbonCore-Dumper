@@ -13,7 +13,7 @@ import re
 
 from .sdk_codegen import CodegenError, _cpp_string, _validate_dump, _jsonl
 from .network_codegen import generate_network_files
-from .reflection_evidence import _struct_matches_element_size, replay_alignments, replay_property_targets
+from .reflection_evidence import _struct_matches_element_size, load_reflection_evidence, replay_alignments, replay_property_targets
 
 KEYWORDS = set("alignas alignof and asm auto bitand bitor bool break case catch char char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not nullptr operator or private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor final override".split())
 KEYWORDS.update('NULL TRUE FALSE ERROR IN OUT OPTIONAL min max GetObject GetClassName SendMessage CreateEvent DeleteFile DrawText GetCurrentTime GetMessage MemoryBarrier'.split())
@@ -23,9 +23,13 @@ PRIMITIVES = {"Int8Property": ("std::int8_t", 1), "ByteProperty": ("std::uint8_t
     "Int64Property": ("std::int64_t", 8), "UInt64Property": ("std::uint64_t", 8),
     "FloatProperty": ("float", 4), "DoubleProperty": ("double", 8)}
 
+_IDENT_INVALID = re.compile(r"[^A-Za-z0-9_]")
+
 
 def identifier(text: str) -> str:
-    result = re.sub(r"[^A-Za-z0-9_]", lambda m: f"_u{ord(m[0]):04X}", text)
+    if text and text.isascii() and text.isidentifier():
+        return ("SDK_" + text) if (text in KEYWORDS or text.startswith("__")) else text
+    result = _IDENT_INVALID.sub(lambda m: f"_u{ord(m[0]):04X}", text)
     if not result or result[0].isdigit(): result = "N_" + result
     if result in KEYWORDS or result.startswith("__"): result = "SDK_" + result
     return result
@@ -421,8 +425,9 @@ def generate_cpp_sdk(dump_dir, output_dir, runtime_profile=None, network_capture
     if output==source or output in source.parents or source in output.parents:raise CodegenError('SDK output must be separate from source dump')
     if output.exists() and (not output.is_dir() or any(output.iterdir())):raise CodegenError('SDK output must be new or empty')
     state,owners,objects=_validate_dump(source)
-    alignment_evidence=replay_alignments(source,state,owners)
-    target_evidence=replay_property_targets(source,state,owners)
+    _,evidence=load_reflection_evidence(source)
+    alignment_evidence=replay_alignments(source,state,owners,evidence=evidence)
+    target_evidence=replay_property_targets(source,state,owners,evidence=evidence)
     if state.get('merged_captures'):
         from .sdk_merge import layout_signature
         by_path={o['path']:o for o in owners}
@@ -468,7 +473,9 @@ def generate_cpp_sdk(dump_dir, output_dir, runtime_profile=None, network_capture
             raise CodegenError('Network snapshot module SHA-256 does not match the SDK source')
         network_owners=_jsonl(network_source/'types.jsonl')
     network_files,network_summary=generate_network_files(network_source,network_owners,verified_owners=owners if network_capture else None,
-                                                        extra_captures=extra_network_captures)
+                                                        extra_captures=extra_network_captures,
+                                                        objects=objects if not network_capture else None,
+                                                        source_state=state if not network_capture else None)
     files.update(network_files)
     files['SDK.hpp']+='#include "Network.hpp"\n'
     manifest={'format':2,'generator':'EbonCore-Dumper C++ SDK','source_build':state.get('build'),
@@ -512,9 +519,15 @@ def generate_cpp_sdk(dump_dir, output_dir, runtime_profile=None, network_capture
         'alignment_unknown':[o['path'] for o in owners if o['kind'] in {'class','struct'} and not o.get('alignment')],
         'abi_comparison_verified':False},ensure_ascii=False,indent=2)+'\n'
     output.mkdir(parents=True)
+    created_dirs={output}
     try:
         for relative,text in files.items():
-            path=output/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(text,encoding='utf-8',newline='\n')
+            path=output/relative
+            parent=path.parent
+            if parent not in created_dirs:
+                parent.mkdir(parents=True,exist_ok=True)
+                created_dirs.add(parent)
+            path.write_text(text,encoding='utf-8',newline='\n')
     except Exception:
         (output/'generation_failed.txt').write_text('Generation interrupted; do not consume this output.\n');raise
     return manifest

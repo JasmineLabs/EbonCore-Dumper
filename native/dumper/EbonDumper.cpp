@@ -167,7 +167,10 @@ static int dump(DWORD pid,const std::filesystem::path& profile,const std::filesy
         reflection.write(output,ok);
         if(ok)try{cacheValidatedProfile(selected.cachePath,module,digest,reflection);}
             catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
-        const auto version=ebon::observeNetworkVersion(*reader,config,module,digest);
+        const auto version=(reflection.codeEvidence.networkVersion&&
+            (reflection.codeEvidence.networkVersion->sha256.empty()||reflection.codeEvidence.networkVersion->sha256==digest))
+            ?*reflection.codeEvidence.networkVersion
+            :ebon::observeNetworkVersion(*reader,config,module,digest);
         ebon::saveNetworkVersion(output,version);cacheNetworkVersion(selected.cachePath,digest,version);
         std::string summary="objects="+std::to_string(reflection.objects.size())+" types="+std::to_string(reflection.types.size())+" properties="+std::to_string(reflection.propertyCount)+" success="+std::to_string(ok?1:0)+"\n";
         std::cout<<summary;
@@ -295,7 +298,11 @@ static bool captureSdk(const ebon::Config& config,const ebon::Module& module,
                 try{cacheValidatedProfile(profileCache,module,digest,current);
                     ebon::console::logf("success","validated profile cache saved: %s",profileCache.u8string().c_str());}
                 catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
-                ebon::saveNetworkVersion(output,ebon::observeNetworkVersion(memory,config,module,digest));
+                const auto version=(current.codeEvidence.networkVersion&&
+                    (current.codeEvidence.networkVersion->sha256.empty()||current.codeEvidence.networkVersion->sha256==digest))
+                    ?*current.codeEvidence.networkVersion
+                    :ebon::observeNetworkVersion(memory,config,module,digest);
+                ebon::saveNetworkVersion(output,version);
                 ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
                     prefix,
                     current.objects.size(),current.types.size(),current.propertyCount,output.u8string().c_str());
@@ -923,11 +930,13 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
         if(sdkLiveCapture)reflection.setCancellationCheck([&](){return consumeSdkLiveToggle(outputPath,sdkLiveToggleSerial);});
         ebon::NetworkVersionObservation lastVersion;
         bool versionPublished=false;ULONGLONG lastVersionScan=0;
-        const auto updateVersion=[&](const std::filesystem::path& where,bool force){
+        const auto updateVersion=[&](const std::filesystem::path& where,bool force,const ebon::NetworkVersionObservation* precomputed=nullptr){
             const auto now=GetTickCount64();
-            if(!force&&versionPublished&&!lastVersion.bindingVerified&&now-lastVersionScan<30000)return;
+            if(!force&&!precomputed&&versionPublished&&!lastVersion.bindingVerified&&now-lastVersionScan<30000)return;
             lastVersionScan=now;
-            const auto version=ebon::observeNetworkVersion(memory,config,mod,digest);
+            const auto version=(precomputed&&(precomputed->sha256.empty()||precomputed->sha256==digest))
+                ?*precomputed
+                :ebon::observeNetworkVersion(memory,config,mod,digest);
             if(version.bindingVerified){config.values["network_version_getter_rva"]=ebon::hex(version.getterRva);
                 config.values["network_version_hello_call_rva"]=ebon::hex(version.helloRva);}
             try{if(!versionPublished||version.getterRva!=lastVersion.getterRva||version.helloRva!=lastVersion.helloRva)cacheNetworkVersion(profileCache,digest,version);}catch(const std::exception& e){ebon::console::logf("warn","NetworkVersion cache: %s",e.what());}
@@ -1051,7 +1060,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                             try{cacheValidatedProfile(profileCache,mod,digest,reflection);
                                 ebon::console::logf("success","validated profile cache saved: %s",profileCache.u8string().c_str());}
                             catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
-                            updateVersion(outputPath,true);
+                            updateVersion(outputPath,true,reflection.codeEvidence.networkVersion?&*reflection.codeEvidence.networkVersion:nullptr);
                             ebon::console::logf("success","%sreflection written: objects=%zu types=%zu properties=%zu output=%s",
                                                 prefix,reflection.objects.size(),reflection.types.size(),reflection.propertyCount,outputPath.u8string().c_str());
                             finishSdk(outputPath,true);
@@ -1152,7 +1161,7 @@ static DWORD WINAPI injectedWorker(LPVOID param) {
                                                 if(ready)try{cacheValidatedProfile(profileCache,mod,digest,next);}
                                                     catch(const std::exception& e){ebon::console::logf("warn","validated profile cache was not saved: %s",e.what());}
                                                 ebon::saveNetworkVersion(followup,ebon::observeNetworkVersion(memory,nextConfig,mod,digest));
-                                                updateVersion(outputPath,true);
+                                                updateVersion(outputPath,true,reflection.codeEvidence.networkVersion?&*reflection.codeEvidence.networkVersion:nullptr);
                                                 ebon::console::logf(ready?"success":"warn","network recapture finished: %s success=%d",followup.u8string().c_str(),ready?1:0);}
                                             catch(const std::exception& e){next.errors.push_back(e.what());next.writeState(followup,false,"failed");throw;}
                                         }catch(const std::exception& e){ebon::console::logf("error","network recapture failed: %s",e.what());}

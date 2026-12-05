@@ -19,8 +19,8 @@ def _optional(value, label, maximum=65535):
     return value
 
 
-def generate_network_files(source: Path, owners: list[dict], verified_owners=None, extra_captures=None) -> tuple[dict, dict]:
-    source_state=json.loads((source/'dump_state.json').read_text(encoding='utf-8'))
+def generate_network_files(source: Path, owners: list[dict], verified_owners=None, extra_captures=None, *, objects=None, source_state=None) -> tuple[dict, dict]:
+    source_state=source_state if source_state is not None else json.loads((source/'dump_state.json').read_text(encoding='utf-8'))
     rejected_tables=[]
     rpcs=[];properties=[]
     for owner in owners:
@@ -38,10 +38,11 @@ def generate_network_files(source: Path, owners: list[dict], verified_owners=Non
                                        rep_index=_optional(field.get('rep_index'),owner['path']+'.'+field['name']+'.rep_index'),
                                        blueprint_replication_condition=_optional(field.get('rep_condition'),owner['path']+'.'+field['name']+'.rep_condition',255),
                                        rep_notify=field.get('rep_notify'),lifetime_condition=None,rep_layout_handle=None))
-    tables=[];active=[];coverage='not_observed';layout_offsets={};candidates=[]
+    tables=[];active=[];coverage='not_observed';layout_offsets={};candidates=[];raw_metadata=None
     path=source/'network_metadata.json'
     if path.is_file():
         raw=json.loads(path.read_text(encoding='utf-8'))
+        raw_metadata=raw
         if raw.get('format')!='EbonNetwork-v1': raise CodegenError('Unsupported network metadata format')
         if len(raw.get('rpcs',[]))!=len(rpcs) or len(raw.get('properties',[]))!=len(properties):
             raise CodegenError('Network metadata row counts do not match reflection')
@@ -100,10 +101,13 @@ def generate_network_files(source: Path, owners: list[dict], verified_owners=Non
         else:accepted.append(row)
     rpcs=accepted
     accepted=[]
+    field_maps={p:{f['name']:f for f in o['fields']} for p,o in by_path.items()}
+    ref_field_maps={p:{f['name']:f for f in o['fields']} for p,o in baseline.items()}
     for row in properties:
-        owner=by_path[row['owner']];reference=baseline.get(row['owner'])
-        field=next(f for f in owner['fields'] if f['name']==row['property'])
-        before=next((f for f in reference['fields'] if f['name']==row['property']),None) if reference else None
+        owner_path=row['owner'];prop_name=row['property']
+        owner=by_path[owner_path];reference=baseline.get(owner_path)
+        field=field_maps[owner_path][prop_name]
+        before=ref_field_maps[owner_path].get(prop_name) if reference else None
         reason=None
         if owner.get('complete') is False and before is None:reason='property owner layout failed in scene snapshot'
         elif before and any(field.get(k)!=before.get(k) for k in ('offset','element_size','array_dim','type')):reason='property layout changed from verified capture'
@@ -130,10 +134,10 @@ def generate_network_files(source: Path, owners: list[dict], verified_owners=Non
             p['rep_notify']=None
     validated_reps={(r['owner'],r['property']) for t in tables if t['kind']=='class_reps' for r in t['entries']}
     for p in properties:p['rep_index_validated']=(p['owner'],p['property']) in validated_reps
-    state=json.loads((source/'dump_state.json').read_text(encoding='utf-8'))
+    state=source_state
     try:version=checked_network_version(source,(state.get('build') or {}).get('sha256'))
     except ValueError as error:raise CodegenError('Invalid NetworkVersion evidence: '+str(error)) from error
-    try:runtime=checked_runtime_mapping(source,owners,(state.get('build') or {}).get('sha256'),active)
+    try:runtime=checked_runtime_mapping(source,owners,(state.get('build') or {}).get('sha256'),active,objects=objects,metadata_raw=raw_metadata)
     except (KeyError,TypeError,ValueError) as error:raise CodegenError('Invalid runtime mapping evidence: '+str(error)) from error
     additional=[];field_conflicts=[]
     for capture in extra_captures or []:
